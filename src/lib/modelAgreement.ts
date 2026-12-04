@@ -4,6 +4,7 @@
  */
 
 import { uvToWindDirSpeedKt } from './altitudeOptimizer';
+import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
 
 export interface ModelSnapshot {
   product: string;
@@ -32,20 +33,10 @@ export function extractModelSnapshot(
   forecastData: unknown,
   targetEpochMs: number,
 ): ModelSnapshot | null {
-  if (!forecastData || typeof forecastData !== 'object') return null;
-  const data = (forecastData as { data?: Record<string, unknown> }).data;
-  if (!data || !Array.isArray(data.ts) || !data.ts.length) return null;
-
-  const ts = data.ts as number[];
-  let idx = 0;
-  let bestDiff = Math.abs(ts[0] - targetEpochMs);
-  for (let i = 1; i < ts.length; i++) {
-    const d = Math.abs(ts[i] - targetEpochMs);
-    if (d < bestDiff) {
-      idx = i;
-      bestDiff = d;
-    }
-  }
+  const unwrapped = unwrapWindyForecastData(forecastData);
+  if (!unwrapped) return null;
+  const { data, timestampsMs } = unwrapped;
+  const { idx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
 
   let windDirDeg: number | null = null;
   let windSpeedKt: number | null = null;
@@ -59,17 +50,26 @@ export function extractModelSnapshot(
       windDirDeg = parsed.dirDeg;
       windSpeedKt = parsed.speedKt;
     }
+  } else if (Array.isArray(data.wind)) {
+    const spdMs = Number(data.wind[idx]);
+    if (Number.isFinite(spdMs)) {
+      windSpeedKt = Math.round(spdMs * 1.943844);
+    }
+    if (Array.isArray(data.windDir) && Number.isFinite(Number(data.windDir[idx]))) {
+      const d = ((Math.round(Number(data.windDir[idx])) % 360) + 360) % 360;
+      windDirDeg = d === 0 ? 360 : d;
+    }
   }
 
   let cloudBaseFt: number | null = null;
   const cbaseArr = data['cbase-surface'] ?? data.cbase;
-  if (Array.isArray(cbaseArr) && Number.isFinite(Number(cbaseArr[idx])) && Number(cbaseArr[idx]) > 0) {
+  if (Array.isArray(cbaseArr) && cbaseArr[idx] != null && Number.isFinite(Number(cbaseArr[idx])) && Number(cbaseArr[idx]) > 0) {
     cloudBaseFt = Math.round(Number(cbaseArr[idx]) * 3.28084);
   }
 
   let precipMm: number | null = null;
-  const precipArr = data['past3hprecip-surface'] ?? data['precip-surface'];
-  if (Array.isArray(precipArr) && Number.isFinite(Number(precipArr[idx]))) {
+  const precipArr = data['past3hprecip-surface'] ?? data['precip-surface'] ?? data.mm ?? data.precip;
+  if (Array.isArray(precipArr) && precipArr[idx] != null && Number.isFinite(Number(precipArr[idx]))) {
     precipMm = Math.round(Number(precipArr[idx]) * 10) / 10;
   }
 

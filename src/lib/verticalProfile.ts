@@ -7,6 +7,7 @@
 
 import type { CorridorPirep } from './flightScoreApi';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
+import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
 
 export interface ProfileSamplePoint {
   distNm: number;
@@ -94,32 +95,22 @@ export function parseWindyProfileColumn(
   targetEpochMs: number,
   terrainFt: number,
 ): { freezingLevelFt: number | null; cloudBaseFt: number | null; cloudTopFt: number | null } {
-  if (!forecastData || typeof forecastData !== 'object') {
+  const unwrapped = unwrapWindyForecastData(forecastData);
+  if (!unwrapped) {
     return { freezingLevelFt: null, cloudBaseFt: null, cloudTopFt: null };
   }
-  const data = (forecastData as { data?: Record<string, unknown> }).data;
-  if (!data || !Array.isArray(data.ts) || !data.ts.length) {
-    return { freezingLevelFt: null, cloudBaseFt: null, cloudTopFt: null };
-  }
-
-  const tsList = data.ts as number[];
-  let idx = 0;
-  let bestDiff = Math.abs(tsList[0] - targetEpochMs);
-  for (let i = 1; i < tsList.length; i++) {
-    const d = Math.abs(tsList[i] - targetEpochMs);
-    if (d < bestDiff) {
-      idx = i;
-      bestDiff = d;
-    }
-  }
+  const { data, timestampsMs } = unwrapped;
+  const { idx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
 
   // Temperature in Windy point forecasts is Kelvin (or Celsius if < 100).
   const toC = (v: number): number => (v > 150 ? v - 273.15 : v);
   const readings: Array<{ altFt: number; tempC: number }> = [];
   for (const lvl of TEMP_LEVELS_FT) {
-    const arr = data[lvl.key];
+    const arr = lvl.key === 'temp-surface' ? (data['temp-surface'] ?? data.temp) : data[lvl.key];
     if (!Array.isArray(arr)) continue;
-    const val = Number(arr[idx]);
+    const raw = arr[idx];
+    if (raw == null) continue;
+    const val = Number(raw);
     if (!Number.isFinite(val)) continue;
     readings.push({
       altFt: lvl.altFt === 0 ? terrainFt : lvl.altFt,

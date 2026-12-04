@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { getElevation, getPointForecastData } from '@windy/fetch';
+  import { getElevation, getMeteogramForecastData, getPointForecastData } from '@windy/fetch';
   import { map, type WindyLeafletLayer } from '@windy/map';
   import { singleclick, type SingleClickEvent } from '@windy/singleclick';
   import store from '@windy/store';
@@ -79,6 +79,7 @@
     formatWindyLevel,
     WINDY_QUICK_OVERLAYS,
   } from './lib/windyLevels';
+  import { resolvePointForecastModel } from './lib/windyPayload';
 
   let recentRoutes: SavedWindyRoute[] = loadRecentRoutes();
   const urlPrefill =
@@ -498,17 +499,17 @@
 
     const etdIso = currentEtdIso();
     const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
-    const product = windyProduct || 'ecmwf';
+    const product = resolvePointForecastModel(windyProduct);
 
     // Always fetch Windy's client-side point forecast for each route airport (powers Model Outlook & ETD-anchored Sweet Spot).
     try {
       const stationEntries = await Promise.all(
         coords.map(async (c) => {
-          const fcst = await getPointForecastData(
-            product,
-            { lat: c.lat, lon: c.lon },
-            config.name,
-          ).catch(() => null);
+          const fcst =
+            (await getPointForecastData(product, { lat: c.lat, lon: c.lon }, config.name).catch(
+              () => null,
+            )) ??
+            (await getMeteogramForecastData(product, { lat: c.lat, lon: c.lon }).catch(() => null));
           return fcst ? ([c.icao, { product, forecastData: fcst }] as const) : null;
         }),
       );
@@ -559,7 +560,15 @@
       const results = await Promise.all(
         points.map(async (pt) => {
           const [fcst, elevRaw] = await Promise.all([
-            getPointForecastData(product, { lat: pt.lat, lon: pt.lon }, config.name).catch(() => null),
+            getMeteogramForecastData(product, { lat: pt.lat, lon: pt.lon })
+              .catch(() => null)
+              .then(
+                (m) =>
+                  m ??
+                  getPointForecastData(product, { lat: pt.lat, lon: pt.lon }, config.name).catch(
+                    () => null,
+                  ),
+              ),
             getElevation(pt.lat, pt.lon).catch(() => 0),
           ]);
           const elevMeters =

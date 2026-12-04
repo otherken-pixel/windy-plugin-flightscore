@@ -61,6 +61,10 @@ declare module '@windy/fetch' {
     coords: { lat: number; lon: number },
     pluginName?: string,
   ): Promise<unknown>;
+  export function getMeteogramForecastData(
+    product: string,
+    coords: { lat: number; lon: number },
+  ): Promise<unknown>;
   export function getElevation(lat: number, lon: number): Promise<number | { data?: number }>;
 }
 

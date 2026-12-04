@@ -1,10 +1,10 @@
 /**
  * Client-side Windy Model Station Outlook evaluator (100% in-browser, zero server upload).
  *
- * Extracts surface winds/gusts, runway crosswind, cloud base/ceiling estimate,
- * temp/dewpoint spread (fog/low-vis proxy), precipitation/convection, and forecast
- * Density Altitude from Windy's `getPointForecastData` payload at any timestamp
- * within the model's horizon (up to ~10 days for ECMWF/GFS).
+ * Supports both Windy's `getPointForecastData` (`DataHash`: `wind`, `windDir`, `gust`, `temp`,
+ * `dewPoint`, `pressure`, `mm`, `convPrecip`, `snow`, `cbase`, `icing`) and
+ * `getMeteogramForecastData` (`MeteogramDataHash`: `wind_u-surface`, `wind_v-surface`,
+ * `gust-surface`, `temp-surface`, `dewpoint-surface`, `cbase-surface`, `lclouds-surface`, etc.).
  *
  * Always tagged as a Model Outlook — never disguised as an official METAR/TAF.
  */
@@ -15,6 +15,7 @@ import {
   type BestRunwayWindResult,
   type RunwayGeometry,
 } from './runwayWind';
+import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
 
 export interface WindyModelStationOutlook {
   available: boolean;
@@ -61,7 +62,9 @@ function numAt(data: Record<string, unknown>, keys: string[], idx: number): numb
   for (const k of keys) {
     const arr = data[k];
     if (Array.isArray(arr) && idx >= 0 && idx < arr.length) {
-      const n = Number(arr[idx]);
+      const raw = arr[idx];
+      if (raw == null) continue;
+      const n = Number(raw);
       if (Number.isFinite(n)) return n;
     }
   }
@@ -69,7 +72,7 @@ function numAt(data: Record<string, unknown>, keys: string[], idx: number): numb
 }
 
 /**
- * Evaluate Windy's client-side point forecast at `targetEpochMs` for a single airport.
+ * Evaluate Windy's client-side point/meteogram forecast at `targetEpochMs` for a single airport.
  */
 export function evaluateWindyModelAtTime(params: {
   forecastData: unknown;
@@ -102,39 +105,41 @@ export function evaluateWindyModelAtTime(params: {
     summary: `No ${modelLabel} forecast for this time`,
   };
 
-  if (!params.forecastData || typeof params.forecastData !== 'object') return empty;
-  const data = (params.forecastData as { data?: Record<string, unknown> }).data;
-  if (!data || !Array.isArray(data.ts) || !data.ts.length) return empty;
+  const unwrapped = unwrapWindyForecastData(params.forecastData);
+  if (!unwrapped) return empty;
+  const { data, timestampsMs } = unwrapped;
+  const { idx, diffMs } = findNearestTimestampIndex(timestampsMs, params.targetEpochMs);
 
-  const tsList = data.ts as number[];
-  let idx = 0;
-  let bestDiff = Math.abs(tsList[0] - params.targetEpochMs);
-  for (let i = 1; i < tsList.length; i++) {
-    const d = Math.abs(tsList[i] - params.targetEpochMs);
-    if (d < bestDiff) {
-      idx = i;
-      bestDiff = d;
-    }
-  }
-  if (bestDiff > MAX_TIME_DELTA_MS) {
+  if (diffMs > MAX_TIME_DELTA_MS) {
     return { ...empty, summary: `Outside ${modelLabel} forecast horizon` };
   }
 
-  const validIso = new Date(tsList[idx]).toISOString();
+  const validIso = new Date(timestampsMs[idx]).toISOString();
 
-  // Surface wind & gusts
-  const u = numAt(data, ['wind_u-surface'], idx);
-  const v = numAt(data, ['wind_v-surface'], idx);
+  // Surface wind & gusts (supports DataHash `wind`/`windDir`/`gust` AND Meteogram `wind_u-surface`/`wind_v-surface`/`gust-surface`)
   let windDirDeg: number | null = null;
   let windKt: number | null = null;
+  const u = numAt(data, ['wind_u-surface'], idx);
+  const v = numAt(data, ['wind_v-surface'], idx);
   if (u != null && v != null) {
     windKt = Math.round(Math.hypot(u, v) * MS_TO_KT);
     if (windKt > 0) {
       const fromDeg = Math.round(((Math.atan2(-u, -v) * 180) / Math.PI + 360) % 360);
       windDirDeg = fromDeg === 0 ? 360 : fromDeg;
     }
+  } else {
+    const spdMs = numAt(data, ['wind'], idx);
+    const dir = numAt(data, ['windDir'], idx);
+    if (spdMs != null) {
+      windKt = Math.round(spdMs * MS_TO_KT);
+    }
+    if (dir != null && (windKt ?? 0) > 0) {
+      const norm = ((Math.round(dir) % 360) + 360) % 360;
+      windDirDeg = norm === 0 ? 360 : norm;
+    }
   }
-  const gustMs = numAt(data, ['gust-surface'], idx);
+
+  const gustMs = numAt(data, ['gust-surface', 'gust'], idx);
   const rawGustKt = gustMs != null ? Math.round(gustMs * MS_TO_KT) : null;
   const gustKt =
     rawGustKt != null && windKt != null && rawGustKt >= windKt + 4 ? rawGustKt : null;
@@ -149,14 +154,15 @@ export function evaluateWindyModelAtTime(params: {
       : null;
 
   // Clouds & estimated ceiling (AGL)
-  const lowCloudPct = numAt(data, ['lclouds-surface'], idx);
-  const midCloudPct = numAt(data, ['mclouds-surface'], idx);
+  const lowCloudPct = numAt(data, ['lclouds-surface', 'lclouds'], idx);
+  const midCloudPct = numAt(data, ['mclouds-surface', 'mclouds'], idx);
   const cbaseM = numAt(data, ['cbase-surface', 'cbase'], idx);
+  const hasCloudCoverData = lowCloudPct != null || midCloudPct != null;
   const hasBrokenOrOvercast =
     (lowCloudPct != null && lowCloudPct >= 50) || (midCloudPct != null && midCloudPct >= 55);
 
   let ceilingFt: number | null = null;
-  if (cbaseM != null && cbaseM > 0 && hasBrokenOrOvercast) {
+  if (cbaseM != null && cbaseM > 0 && (!hasCloudCoverData || hasBrokenOrOvercast)) {
     ceilingFt = Math.max(100, Math.round((cbaseM * M_TO_FT) / 100) * 100);
   } else if (lowCloudPct != null && lowCloudPct >= 75) {
     ceilingFt = 2500;
@@ -165,17 +171,20 @@ export function evaluateWindyModelAtTime(params: {
   }
 
   // Temperature, dewpoint, fog/mist proxy, and forecast Density Altitude
-  const rawTemp = numAt(data, ['temp-surface'], idx);
-  const rawDew = numAt(data, ['dewpoint-surface'], idx);
+  const rawTemp = numAt(data, ['temp-surface', 'temp'], idx);
+  const rawDew = numAt(data, ['dewpoint-surface', 'dewPoint', 'dewpoint'], idx);
   const tempC = rawTemp != null ? Math.round(toCelsius(rawTemp) * 10) / 10 : null;
   const dewpointC = rawDew != null ? Math.round(toCelsius(rawDew) * 10) / 10 : null;
   const spreadC =
     tempC != null && dewpointC != null ? Math.round((tempC - dewpointC) * 10) / 10 : null;
-  const fogRisk = spreadC != null && (spreadC <= 1.8 || (spreadC <= 2.5 && (windKt ?? 0) <= 6));
+  const rh = numAt(data, ['rh-surface', 'rh'], idx);
+  const fogRisk =
+    (spreadC != null && (spreadC <= 1.8 || (spreadC <= 2.5 && (windKt ?? 0) <= 6))) ||
+    (spreadC == null && rh != null && rh >= 95 && (windKt ?? 0) <= 6);
 
   let densityAltFt: number | null = null;
   if (tempC != null && params.elevFt != null && Number.isFinite(params.elevFt)) {
-    const rawPress = numAt(data, ['pressure-surface'], idx);
+    const rawPress = numAt(data, ['pressure-surface', 'pressure'], idx);
     const hPa = rawPress != null ? (rawPress > 2000 ? rawPress / 100 : rawPress) : 1013.25;
     const paFt = params.elevFt + (1013.25 - hPa) * 30;
     const isaTempC = 15 - (paFt / 1000) * 1.98;
@@ -183,13 +192,17 @@ export function evaluateWindyModelAtTime(params: {
   }
 
   // Precipitation & convective risk
-  const precipMm = numAt(data, ['rain-surface', 'precip', 'past3hprecip-surface'], idx);
+  const precipMm = numAt(data, ['rain-surface', 'mm', 'precip', 'past3hprecip-surface'], idx);
   const ptype = numAt(data, ['ptype-surface'], idx);
-  const freezingPrecip = ptype === 7 || ptype === 8;
-  const cape = numAt(data, ['cape-surface'], idx);
+  const icingVal = numAt(data, ['icing'], idx);
+  const freezingPrecip =
+    ptype === 7 || ptype === 8 || (icingVal != null && icingVal >= 2);
+  const cape = numAt(data, ['cape-surface', 'cape'], idx);
+  const convPrecip = numAt(data, ['convPrecip'], idx);
   const convectiveRisk =
     (cape != null && cape >= 800) ||
-    (cape != null && cape >= 400 && precipMm != null && precipMm >= 1);
+    (cape != null && cape >= 400 && precipMm != null && precipMm >= 1) ||
+    (convPrecip != null && convPrecip >= 2);
 
   // Derive conservative model flight category
   let flightCategory: FlightCategory = 'VFR';
@@ -207,7 +220,6 @@ export function evaluateWindyModelAtTime(params: {
     flightCategory = 'MVFR';
   }
 
-  // Build concise human summary
   const parts: string[] = [flightCategory];
   if (ceilingFt != null) {
     parts.push(`est ceil ${ceilingFt.toLocaleString()} ft`);

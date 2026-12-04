@@ -6,6 +6,7 @@
  */
 
 import { altitudeFtToWindyLevel } from './windyLevels';
+import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
 
 export interface WindVectorSample {
   altitudeFt: number;
@@ -118,20 +119,10 @@ export function extractWindyPointWinds(
   forecastData: unknown,
   targetEpochMs: number,
 ): WindVectorSample[] {
-  if (!forecastData || typeof forecastData !== 'object') return [];
-  const data = (forecastData as { data?: Record<string, unknown> }).data;
-  if (!data || !Array.isArray(data.ts) || !data.ts.length) return [];
-
-  const tsList = data.ts as number[];
-  let bestIdx = 0;
-  let bestDiff = Math.abs(tsList[0] - targetEpochMs);
-  for (let i = 1; i < tsList.length; i++) {
-    const d = Math.abs(tsList[i] - targetEpochMs);
-    if (d < bestDiff) {
-      bestIdx = i;
-      bestDiff = d;
-    }
-  }
+  const unwrapped = unwrapWindyForecastData(forecastData);
+  if (!unwrapped) return [];
+  const { data, timestampsMs } = unwrapped;
+  const { idx: bestIdx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
 
   const samples: WindVectorSample[] = [];
   for (const altFt of CANDIDATE_CRUISE_ALTITUDES) {

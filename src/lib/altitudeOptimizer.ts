@@ -114,27 +114,75 @@ export function computeAltitudeOptions(params: {
   return rows;
 }
 
-/** Extract wind samples at standard pressure levels from Windy's client-side `getPointForecastData` payload. */
+const WINDY_PRESSURE_LEVELS_FT: ReadonlyArray<{ code: string; altFt: number }> = [
+  { code: 'surface', altFt: 0 },
+  { code: '950h', altFt: 2000 },
+  { code: '925h', altFt: 2500 },
+  { code: '900h', altFt: 3000 },
+  { code: '850h', altFt: 5000 },
+  { code: '800h', altFt: 6500 },
+  { code: '700h', altFt: 10000 },
+  { code: '600h', altFt: 14000 },
+  { code: '500h', altFt: 18000 },
+];
+
+/**
+ * Extract wind samples for the given cruise altitude ladder from Windy's client-side
+ * meteogram/point forecast, linearly interpolating U/V components between pressure levels.
+ */
 export function extractWindyPointWinds(
   forecastData: unknown,
   targetEpochMs: number,
+  candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
 ): WindVectorSample[] {
   const unwrapped = unwrapWindyForecastData(forecastData);
   if (!unwrapped) return [];
   const { data, timestampsMs } = unwrapped;
   const { idx: bestIdx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
 
-  const samples: WindVectorSample[] = [];
-  for (const altFt of CANDIDATE_CRUISE_ALTITUDES) {
-    const lvl = altitudeFtToWindyLevel(altFt).code;
-    const uArr = data[`wind_u-${lvl}`];
-    const vArr = data[`wind_v-${lvl}`];
+  const availableLevels: Array<{ altFt: number; u: number; v: number }> = [];
+  for (const lvl of WINDY_PRESSURE_LEVELS_FT) {
+    const uArr = data[`wind_u-${lvl.code}`];
+    const vArr = data[`wind_v-${lvl.code}`];
     if (!Array.isArray(uArr) || !Array.isArray(vArr)) continue;
     const u = Number(uArr[bestIdx]);
     const v = Number(vArr[bestIdx]);
     if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+    availableLevels.push({ altFt: lvl.altFt, u, v });
+  }
+  if (!availableLevels.length) return [];
+
+  const samples: WindVectorSample[] = [];
+  for (const altFt of candidateAltitudes) {
+    const lvlCode = altitudeFtToWindyLevel(altFt).code;
+    let u: number;
+    let v: number;
+
+    if (altFt <= availableLevels[0].altFt) {
+      u = availableLevels[0].u;
+      v = availableLevels[0].v;
+    } else if (altFt >= availableLevels[availableLevels.length - 1].altFt) {
+      const last = availableLevels[availableLevels.length - 1];
+      u = last.u;
+      v = last.v;
+    } else {
+      let lo = availableLevels[0];
+      let hi = availableLevels[availableLevels.length - 1];
+      for (let i = 0; i < availableLevels.length - 1; i++) {
+        if (availableLevels[i].altFt <= altFt && availableLevels[i + 1].altFt >= altFt) {
+          lo = availableLevels[i];
+          hi = availableLevels[i + 1];
+          break;
+        }
+      }
+      const span = Math.max(1, hi.altFt - lo.altFt);
+      const frac = (altFt - lo.altFt) / span;
+      u = lo.u + (hi.u - lo.u) * frac;
+      v = lo.v + (hi.v - lo.v) * frac;
+    }
+
     const { dirDeg, speedKt } = uvToWindDirSpeedKt(u, v);
-    samples.push({ altitudeFt: altFt, levelCode: lvl, windDirDeg: dirDeg, windSpeedKt: speedKt });
+    samples.push({ altitudeFt: altFt, levelCode: lvlCode, windDirDeg: dirDeg, windSpeedKt: speedKt });
   }
   return samples;
 }

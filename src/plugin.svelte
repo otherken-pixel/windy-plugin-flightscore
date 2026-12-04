@@ -17,6 +17,12 @@
   } from './lib/corridorAlternates';
   import { evaluateDepartureWindow, type DepartureWindowSlot } from './lib/departureWindow';
   import {
+    buildFaaCruiseLadder,
+    checkCruiseAltHemisphericCompliance,
+    describeFaaHemisphericRule,
+    trueToMagneticCourseDeg,
+  } from './lib/faaAltitudes';
+  import {
     buildFlightScoreDeepLink,
     fetchCorridorAlternates,
     fetchCorridorHazards,
@@ -104,6 +110,7 @@
   let focusedLegIndex: number | null = null;
   let navLog: MultiLegNavLog | null = null;
   let legTailwindsKt: Record<number, number> = {};
+  let activeMagCourseDeg: number | null = null;
   const defaultEtd = new Date(Math.ceil((Date.now() + 2 * 3600_000) / 1800_000) * 1800_000);
   let etdDateUtc = defaultEtd.toISOString().slice(0, 10);
   let etdTimeUtc = defaultEtd.toISOString().slice(11, 16);
@@ -655,7 +662,13 @@
         profileCoords[profileCoords.length - 1].lat,
         profileCoords[profileCoords.length - 1].lon,
       );
-      const windSamples = extractWindyPointWinds(midForecast, profileTargetMs);
+      const midLat = (profileCoords[0].lat + profileCoords[profileCoords.length - 1].lat) / 2;
+      const midLon = (profileCoords[0].lon + profileCoords[profileCoords.length - 1].lon) / 2;
+      const magCourse = trueToMagneticCourseDeg(courseDeg, midLat, midLon);
+      activeMagCourseDeg = magCourse;
+      const faaLadder = buildFaaCruiseLadder(flightRules, magCourse);
+
+      const windSamples = extractWindyPointWinds(midForecast, profileTargetMs, faaLadder);
       altitudeOptions = computeAltitudeOptions({
         samples: windSamples,
         trueCourseDeg: courseDeg,
@@ -723,6 +736,8 @@
         altitudeOptions,
         freezingLevelFt: minFrz,
         turboBand: turboAltitudeBand,
+        flightRules,
+        magneticCourseDeg: activeMagCourseDeg,
       });
 
       const projectedPireps = projectPirepsOntoProfile(profileCoords, hazardsData?.pireps ?? []);
@@ -801,6 +816,8 @@
         altitudeOptions,
         freezingLevelFt: lastMinFreezingFt,
         turboBand: turboAltitudeBand,
+        flightRules,
+        magneticCourseDeg: activeMagCourseDeg,
       });
     }
     vfrAlternates = selectVfrBailoutAlternates({
@@ -967,6 +984,8 @@
         altitudeOptions,
         freezingLevelFt: lastMinFreezingFt,
         turboBand: turboAltitudeBand,
+        flightRules,
+        magneticCourseDeg: activeMagCourseDeg,
       });
     }
   }
@@ -1168,6 +1187,11 @@
   });
 
   $: targetWindyLevel = altitudeFtToWindyLevel(cruiseAltFt);
+  $: faaRule = activeMagCourseDeg != null ? describeFaaHemisphericRule(flightRules, activeMagCourseDeg) : null;
+  $: cruiseAltCheck =
+    activeMagCourseDeg != null
+      ? checkCruiseAltHemisphericCompliance(cruiseAltFt, flightRules, activeMagCourseDeg)
+      : { compliant: true, suggestedAltFt: null, hint: null };
 
   onMount(() => {
     store.on('level', onLevelChange);
@@ -1341,6 +1365,24 @@
         />
       </div>
     </div>
+
+    {#if !cruiseAltCheck.compliant && cruiseAltCheck.hint}
+      <div class="fs-section-head">
+        <span class="fs-note fs-warn">{cruiseAltCheck.hint}</span>
+        {#if cruiseAltCheck.suggestedAltFt != null}
+          <button
+            type="button"
+            class="fs-link-btn fs-mono"
+            on:click={() => {
+              cruiseAltFt = cruiseAltCheck.suggestedAltFt ?? cruiseAltFt;
+              recomputeAssessment(false);
+            }}
+          >
+            Use {cruiseAltCheck.suggestedAltFt.toLocaleString()} ft
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     <div class="fs-field">
       <div class="fs-section-head">
@@ -1699,7 +1741,13 @@
           class:fs-chip--active={turboAltitudeBand}
           on:click={handleToggleTurboBand}
         >
-          {turboAltitudeBand ? 'Turbo/O2 (11k–17k)' : 'Standard (5k–11k)'}
+          {faaRule
+            ? turboAltitudeBand
+              ? faaRule.turboLabel
+              : faaRule.standardLabel
+            : turboAltitudeBand
+              ? 'Turbo/O2 (11k–17k)'
+              : 'Standard (5k–11k)'}
         </button>
       </div>
       {#if openSections.sweetSpot}
@@ -1717,7 +1765,7 @@
           </div>
           {#each sweetSpot.altitudes as altFt, r}
             <div class="fs-matrix-row">
-              <span class="fs-mono fs-matrix-alt">{altFt / 1000}k</span>
+              <span class="fs-mono fs-matrix-alt">{Number.isInteger(altFt / 1000) ? `${altFt / 1000}k` : `${(altFt / 1000).toFixed(1)}k`}</span>
               {#each sweetSpot.cells[r] as cell}
                 <button
                   type="button"
@@ -1761,7 +1809,7 @@
     <div class="fs-card">
       <div class="fs-section-head">
         <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('altitude')}>
-          {openSections.altitude ? '▾' : '▸'} Altitude Winds, ETE &amp; Fuel ({gph} GPH)
+          {openSections.altitude ? '▾' : '▸'} Altitude Winds{faaRule ? ` · ${faaRule.badgeLabel}` : ''} ({gph} GPH)
         </button>
       </div>
       {#if openSections.altitude}

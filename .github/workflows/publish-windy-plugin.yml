@@ -1,0 +1,23 @@
+name: Publish Windy Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Package and upload to Windy
+        env:
+          WINDY_API_KEY: ${{ secrets.WINDY_API_KEY }}
+        run: bash scripts/publish.sh

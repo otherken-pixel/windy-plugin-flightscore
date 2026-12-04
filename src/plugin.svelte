@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { getPointForecastData } from '@windy/fetch';
+  import { getElevation, getPointForecastData } from '@windy/fetch';
   import { map, type WindyLeafletLayer } from '@windy/map';
   import { singleclick, type SingleClickEvent } from '@windy/singleclick';
   import store from '@windy/store';
@@ -11,16 +11,23 @@
     extractWindyPointWinds,
     type AltitudeOptionRow,
   } from './lib/altitudeOptimizer';
+  import {
+    selectVfrBailoutAlternates,
+    type QualifiedVfrAlternate,
+  } from './lib/corridorAlternates';
   import { evaluateDepartureWindow, type DepartureWindowSlot } from './lib/departureWindow';
   import {
     buildFlightScoreDeepLink,
+    fetchCorridorAlternates,
     fetchCorridorHazards,
     fetchRouteWeather,
     fetchSharedRoute,
     findNearestAirports,
+    type CorridorAlternateCandidate,
     type CorridorHazardsResponse,
     type RouteWeatherResponse,
   } from './lib/flightScoreApi';
+  import { buildFlightSimStep, type FlightSimStep } from './lib/flightSimulation';
   import {
     DEFAULT_LOCAL_MINIMUMS,
     evaluateRoutePreview,
@@ -39,7 +46,25 @@
     summarizeRouteLegs,
     type RouteCoordPoint,
   } from './lib/routeGeo';
+  import {
+    buildForeFlightRouteString,
+    buildPreflightShareText,
+    buildWindyPluginShareUrl,
+    parseWindyPluginUrlParams,
+  } from './lib/routeShare';
   import { parseSharedBriefId } from './lib/sharedBriefLink';
+  import {
+    buildSweetSpotMatrix,
+    type SweetSpotCell,
+    type SweetSpotMatrix,
+  } from './lib/sweetSpotMatrix';
+  import {
+    parseWindyProfileColumn,
+    projectPirepsOntoProfile,
+    sampleRoutePoints,
+    type ProfileSamplePoint,
+    type VerticalProfileModel,
+  } from './lib/verticalProfile';
   import {
     altitudeFtToWindyLevel,
     formatWindyLevel,
@@ -47,26 +72,42 @@
   } from './lib/windyLevels';
 
   let recentRoutes: SavedWindyRoute[] = loadRecentRoutes();
+  const urlPrefill =
+    typeof window !== 'undefined' ? parseWindyPluginUrlParams(window.location.search) : null;
   const initialRoute = recentRoutes[0];
 
-  let depInput = initialRoute?.dep ?? 'KOSH';
-  let destInput = initialRoute?.dest ?? 'KMSN';
-  let stopsInput = initialRoute?.stops ?? '';
-  let flightRules: 'VFR' | 'IFR' = initialRoute?.flightRules ?? 'VFR';
-  let cruiseAltFt = initialRoute?.cruiseAltFt ?? 6500;
+  let depInput = urlPrefill?.dep ?? initialRoute?.dep ?? 'KOSH';
+  let destInput = urlPrefill?.dest ?? initialRoute?.dest ?? 'KMSN';
+  let stopsInput = urlPrefill?.stops ?? initialRoute?.stops ?? '';
+  let flightRules: 'VFR' | 'IFR' = urlPrefill?.flightRules ?? initialRoute?.flightRules ?? 'VFR';
+  let cruiseAltFt = urlPrefill?.cruiseAltFt ?? initialRoute?.cruiseAltFt ?? 6500;
   let tasKt = initialRoute?.tasKt ?? 115;
   let etdLocalInput = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 16);
 
   let pickOnMapMode = false;
   let showHazardsOnMap = true;
+  let showAlternatesOnMap = false;
   let loading = false;
   let errorMsg: string | null = null;
+  let copyFeedback: string | null = null;
+
   let weatherData: RouteWeatherResponse | null = null;
   let hazardsData: CorridorHazardsResponse | null = null;
+  let rawAlternateCandidates: CorridorAlternateCandidate[] = [];
+  let vfrAlternates: QualifiedVfrAlternate[] = [];
   let assessment: RoutePreviewAssessment | null = null;
   let windowSlots: DepartureWindowSlot[] = [];
   let altitudeOptions: AltitudeOptionRow[] = [];
+  let sweetSpot: SweetSpotMatrix | null = null;
+  let verticalProfile: VerticalProfileModel | null = null;
   let totalDistNm = 0;
+
+  // Simulate Flight animation state
+  let simPlaying = false;
+  let simProgressPct = 0;
+  let simStep: FlightSimStep | null = null;
+  let simTimer: ReturnType<typeof setInterval> | null = null;
+  let simAircraftMarker: WindyLeafletLayer | null = null;
 
   let showMinimums = false;
   let minimums: LocalPersonalMinimums = loadLocalMinimums();
@@ -115,7 +156,38 @@
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
 
+  function currentRouteCoords(): RouteCoordPoint[] {
+    if (!weatherData) return [];
+    return weatherData.stations
+      .filter((s) => s.airport != null)
+      .map((s) => ({ icao: s.icao, lat: s.airport!.lat, lon: s.airport!.lon }));
+  }
+
+  function clearSimMarker(): void {
+    if (simAircraftMarker) {
+      try {
+        map.removeLayer(simAircraftMarker);
+      } catch {
+        try {
+          simAircraftMarker.remove();
+        } catch {
+          /* ignore */
+        }
+      }
+      simAircraftMarker = null;
+    }
+  }
+
+  function stopSimulation(): void {
+    simPlaying = false;
+    if (simTimer) {
+      clearInterval(simTimer);
+      simTimer = null;
+    }
+  }
+
   function clearMapOverlay(): void {
+    clearSimMarker();
     for (const layer of routeLayers) {
       try {
         map.removeLayer(layer);
@@ -123,11 +195,63 @@
         try {
           layer.remove();
         } catch {
-          /* ignore cleanup errors */
+          /* ignore */
         }
       }
     }
     routeLayers = [];
+  }
+
+  function updateSimAtProgress(pct: number): void {
+    simProgressPct = Math.min(100, Math.max(0, Math.round(pct)));
+    const coords = currentRouteCoords();
+    if (coords.length < 2) return;
+    const etdIso = currentEtdIso();
+    const etdMs = etdIso ? Date.parse(etdIso) : Date.now();
+    const selectedAltRow = altitudeOptions.find((a) => a.altitudeFt === cruiseAltFt);
+    const estEteMin =
+      selectedAltRow?.eteMinutes ?? Math.max(15, Math.round((totalDistNm / Math.max(60, tasKt)) * 60));
+
+    const step = buildFlightSimStep({
+      coords,
+      progress01: simProgressPct / 100,
+      etdEpochMs: etdMs,
+      totalEteMin: estEteMin,
+    });
+    if (!step) return;
+    simStep = step;
+    store.set('timestamp', step.simEpochMs);
+
+    clearSimMarker();
+    if (window.L && typeof window.L.divIcon === 'function' && typeof window.L.marker === 'function') {
+      const icon = window.L.divIcon({
+        className: 'fs-sim-ac-wrap',
+        html: `<div style="transform:rotate(${step.headingDeg - 90}deg);font-size:18px;line-height:1;color:#fde047;text-shadow:0 1px 4px rgba(0,0,0,0.85);">✈</div>`,
+        iconSize: [22, 22],
+        iconAnchor: [11, 11],
+      });
+      simAircraftMarker = window.L.marker([step.lat, step.lon], { icon });
+      simAircraftMarker.addTo(map);
+    }
+  }
+
+  function handleToggleSimPlay(): void {
+    if (simPlaying) {
+      stopSimulation();
+      return;
+    }
+    const coords = currentRouteCoords();
+    if (coords.length < 2) return;
+    simPlaying = true;
+    if (simProgressPct >= 100) simProgressPct = 0;
+    updateSimAtProgress(simProgressPct);
+    simTimer = setInterval(() => {
+      if (simProgressPct >= 100) {
+        stopSimulation();
+        return;
+      }
+      updateSimAtProgress(simProgressPct + 10);
+    }, 900);
   }
 
   function renderMapOverlay(fitToRoute = false): void {
@@ -135,12 +259,7 @@
     if (!weatherData || !assessment || !window.L) return;
 
     const L = window.L;
-    const coords: RouteCoordPoint[] = [];
-
-    for (const st of weatherData.stations) {
-      if (!st.airport) continue;
-      coords.push({ icao: st.icao, lat: st.airport.lat, lon: st.airport.lon });
-    }
+    const coords = currentRouteCoords();
 
     // 1. Optional Corridor SIGMETs / G-AIRMETs polygons
     if (showHazardsOnMap && hazardsData?.sigmets.length && typeof L.polygon === 'function') {
@@ -198,7 +317,22 @@
       }
     }
 
-    // 3. Optional PIREP pins
+    // 3. Optional VFR Bailout / Alternate pins
+    if (showAlternatesOnMap && vfrAlternates.length && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+      for (const alt of vfrAlternates) {
+        const altIcon = L.divIcon({
+          className: 'fs-alt-pin-wrap',
+          html: `<div style="padding:1px 5px;border-radius:999px;background:rgba(20,83,45,0.92);border:1px solid #4ade80;color:#dcfce7;font:700 9px/1.2 system-ui,sans-serif;white-space:nowrap;">ALT ${alt.icao}</div>`,
+          iconSize: [60, 16],
+          iconAnchor: [30, 8],
+        });
+        const am = L.marker([alt.lat, alt.lon], { icon: altIcon });
+        am.addTo(map);
+        routeLayers.push(am);
+      }
+    }
+
+    // 4. Optional PIREP pins
     if (showHazardsOnMap && hazardsData?.pireps.length && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
       for (const p of hazardsData.pireps.slice(0, 20)) {
         const tag = p.icing ? `ICE ${p.icing}` : p.turbulence ? `TB ${p.turbulence}` : 'UA';
@@ -216,7 +350,7 @@
       }
     }
 
-    // 4. Flight-category colored station pills
+    // 5. Flight-category colored station pills
     for (const st of weatherData.stations) {
       if (!st.airport) continue;
       const evalRow = assessment.stations.find((e) => e.icao === st.icao);
@@ -269,48 +403,110 @@
     }
   }
 
-  async function refreshAltitudeOptimizer(coords: RouteCoordPoint[]): Promise<void> {
+  async function refreshClientSideProfileAndWinds(coords: RouteCoordPoint[]): Promise<void> {
     if (coords.length < 2) {
       altitudeOptions = [];
+      sweetSpot = null;
+      verticalProfile = null;
       return;
     }
+
+    const etdIso = currentEtdIso();
+    const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
+    const product = windyProduct || 'ecmwf';
+    const { points, totalDistNm: sampledTotalNm, stationTicks } = sampleRoutePoints(coords, 6);
+    if (!points.length) return;
+
     try {
-      const midLat = coords.reduce((s, c) => s + c.lat, 0) / coords.length;
-      const midLon = coords.reduce((s, c) => s + c.lon, 0) / coords.length;
+      const results = await Promise.all(
+        points.map(async (pt) => {
+          const [fcst, elevRaw] = await Promise.all([
+            getPointForecastData(product, { lat: pt.lat, lon: pt.lon }, config.name).catch(() => null),
+            getElevation(pt.lat, pt.lon).catch(() => 0),
+          ]);
+          const elevMeters =
+            typeof elevRaw === 'number'
+              ? elevRaw
+              : elevRaw && typeof elevRaw === 'object' && typeof elevRaw.data === 'number'
+                ? elevRaw.data
+                : 0;
+          const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
+          const col = parseWindyProfileColumn(fcst, targetMs, terrainFt);
+          return {
+            fcst,
+            sample: {
+              distNm: pt.distNm,
+              lat: pt.lat,
+              lon: pt.lon,
+              terrainFt,
+              freezingLevelFt: col.freezingLevelFt,
+              cloudBaseFt: col.cloudBaseFt,
+              cloudTopFt: col.cloudTopFt,
+            } satisfies ProfileSamplePoint,
+          };
+        }),
+      );
+
+      const samples = results.map((r) => r.sample);
+      const midForecast = results[Math.floor(results.length / 2)]?.fcst;
       const courseDeg = computeTrueCourseDeg(
         coords[0].lat,
         coords[0].lon,
         coords[coords.length - 1].lat,
         coords[coords.length - 1].lon,
       );
-      const etdIso = currentEtdIso();
-      const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
-      const forecast = await getPointForecastData(
-        windyProduct || 'ecmwf',
-        { lat: midLat, lon: midLon },
-        config.name,
-      );
-      const samples = extractWindyPointWinds(forecast, targetMs);
+      const windSamples = extractWindyPointWinds(midForecast, targetMs);
       altitudeOptions = computeAltitudeOptions({
-        samples,
+        samples: windSamples,
         trueCourseDeg: courseDeg,
-        routeDistNm: totalDistNm || 50,
+        routeDistNm: sampledTotalNm || 50,
         tasKt,
       });
+
+      const minFrz = samples.reduce<number | null>(
+        (min, s) =>
+          s.freezingLevelFt != null && (min == null || s.freezingLevelFt < min)
+            ? s.freezingLevelFt
+            : min,
+        null,
+      );
+      sweetSpot = buildSweetSpotMatrix({
+        windowSlots,
+        altitudeOptions,
+        freezingLevelFt: minFrz,
+      });
+
+      const projectedPireps = projectPirepsOntoProfile(coords, hazardsData?.pireps ?? []);
+      const maxFeatureAlt = Math.max(
+        14000,
+        cruiseAltFt + 3000,
+        ...samples.map((s) => Math.max(s.terrainFt + 2000, s.freezingLevelFt ?? 0, s.cloudTopFt ?? 0)),
+        ...projectedPireps.map((p) => p.altFt + 1500),
+      );
+
+      verticalProfile = {
+        totalDistNm: sampledTotalNm,
+        maxAltFt: Math.min(24000, Math.ceil(maxFeatureAlt / 2000) * 2000),
+        cruiseAltFt,
+        samples,
+        pireps: projectedPireps,
+        stationTicks,
+      };
     } catch {
-      altitudeOptions = [];
+      verticalProfile = null;
     }
   }
 
   function recomputeAssessment(fitToRoute = false): void {
+    stopSimulation();
     if (!weatherData) {
       assessment = null;
       windowSlots = [];
+      sweetSpot = null;
+      verticalProfile = null;
       return;
     }
-    const coords: RouteCoordPoint[] = weatherData.stations
-      .filter((s) => s.airport != null)
-      .map((s) => ({ icao: s.icao, lat: s.airport!.lat, lon: s.airport!.lon }));
+    const coords = currentRouteCoords();
     const { totalNm } = summarizeRouteLegs(coords);
     totalDistNm = totalNm;
     assessment = evaluateRoutePreview(
@@ -322,8 +518,14 @@
       cruiseAltFt,
     );
     windowSlots = evaluateDepartureWindow(weatherData.stations, flightRules, minimums);
+    vfrAlternates = selectVfrBailoutAlternates({
+      candidates: rawAlternateCandidates,
+      routeCoords: coords,
+      excludeIcaos: currentRouteCodes(),
+      minimums,
+    });
     renderMapOverlay(fitToRoute);
-    void refreshAltitudeOptimizer(coords);
+    void refreshClientSideProfileAndWinds(coords);
   }
 
   async function refreshWeather(): Promise<void> {
@@ -334,6 +536,9 @@
     }
     loading = true;
     errorMsg = null;
+    stopSimulation();
+    simProgressPct = 0;
+    simStep = null;
     try {
       weatherData = await fetchRouteWeather(codes);
       recentRoutes = rememberRecentRoute({
@@ -345,14 +550,18 @@
         tasKt,
       });
 
-      const coords: RouteCoordPoint[] = weatherData.stations
-        .filter((s) => s.airport != null)
-        .map((s) => ({ icao: s.icao, lat: s.airport!.lat, lon: s.airport!.lon }));
+      const coords = currentRouteCoords();
       const bbox = computeCorridorBbox(coords, 1.0);
       if (bbox) {
-        hazardsData = await fetchCorridorHazards(bbox).catch(() => null);
+        const [haz, alts] = await Promise.all([
+          fetchCorridorHazards(bbox).catch(() => null),
+          fetchCorridorAlternates(bbox).catch(() => null),
+        ]);
+        hazardsData = haz;
+        rawAlternateCandidates = alts?.alternates ?? [];
       } else {
         hazardsData = null;
+        rawAlternateCandidates = [];
       }
 
       recomputeAssessment(true);
@@ -388,6 +597,14 @@
     recomputeAssessment(false);
   }
 
+  function handleSelectSweetSpotCell(cell: SweetSpotCell): void {
+    etdLocalInput = cell.iso.slice(0, 16);
+    cruiseAltFt = cell.altitudeFt;
+    store.set('timestamp', cell.epochMs);
+    store.set('level', cell.levelCode);
+    recomputeAssessment(false);
+  }
+
   function handleSelectAltitudeRow(row: AltitudeOptionRow): void {
     cruiseAltFt = row.altitudeFt;
     store.set('level', row.levelCode);
@@ -397,6 +614,23 @@
   function handleToggleHazards(): void {
     showHazardsOnMap = !showHazardsOnMap;
     renderMapOverlay(false);
+  }
+
+  function handleToggleAlternates(): void {
+    showAlternatesOnMap = !showAlternatesOnMap;
+    renderMapOverlay(false);
+  }
+
+  async function copyToClipboard(text: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      copyFeedback = `Copied ${label}`;
+      setTimeout(() => {
+        if (copyFeedback === `Copied ${label}`) copyFeedback = null;
+      }, 2200);
+    } catch {
+      copyFeedback = 'Clipboard unavailable in this browser';
+    }
   }
 
   function handleSyncAltitude(): void {
@@ -418,6 +652,10 @@
     const st = weatherData?.stations.find((s) => s.icao === icao);
     if (!st?.airport) return;
     map.setView([st.airport.lat, st.airport.lon], 9);
+  }
+
+  function handlePanToCoords(lat: number, lon: number): void {
+    map.setView([lat, lon], 9);
   }
 
   function handleMinimumsChange(): void {
@@ -509,6 +747,46 @@
     if (typeof v === 'string') windyProduct = v;
   };
 
+  // SVG Cross-Section coordinate helpers (viewBox 0 0 280 135)
+  const SVG_W = 280;
+  const SVG_H = 135;
+  const PAD_L = 26;
+  const PAD_R = 8;
+  const PAD_T = 10;
+  const PAD_B = 20;
+  const pxX = (distNm: number, total: number) =>
+    PAD_L + (Math.min(total, Math.max(0, distNm)) / Math.max(1, total)) * (SVG_W - PAD_L - PAD_R);
+  const pxY = (altFt: number, maxAlt: number) =>
+    SVG_H - PAD_B - (Math.min(maxAlt, Math.max(0, altFt)) / Math.max(1000, maxAlt)) * (SVG_H - PAD_T - PAD_B);
+
+  $: terrainPoints = verticalProfile
+    ? [
+        `${PAD_L},${SVG_H - PAD_B}`,
+        ...verticalProfile.samples.map(
+          (s) => `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.terrainFt, verticalProfile!.maxAltFt).toFixed(1)}`,
+        ),
+        `${SVG_W - PAD_R},${SVG_H - PAD_B}`,
+      ].join(' ')
+    : '';
+
+  $: freezingPoints = verticalProfile
+    ? verticalProfile.samples
+        .filter((s) => s.freezingLevelFt != null)
+        .map(
+          (s) => `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.freezingLevelFt!, verticalProfile!.maxAltFt).toFixed(1)}`,
+        )
+        .join(' ')
+    : '';
+
+  $: cruiseTrackPoints = verticalProfile && verticalProfile.samples.length >= 2
+    ? [
+        `${PAD_L},${pxY(verticalProfile.samples[0].terrainFt, verticalProfile.maxAltFt).toFixed(1)}`,
+        `${pxX(verticalProfile.totalDistNm * 0.12, verticalProfile.totalDistNm).toFixed(1)},${pxY(verticalProfile.cruiseAltFt, verticalProfile.maxAltFt).toFixed(1)}`,
+        `${pxX(verticalProfile.totalDistNm * 0.88, verticalProfile.totalDistNm).toFixed(1)},${pxY(verticalProfile.cruiseAltFt, verticalProfile.maxAltFt).toFixed(1)}`,
+        `${SVG_W - PAD_R},${pxY(verticalProfile.samples[verticalProfile.samples.length - 1].terrainFt, verticalProfile.maxAltFt).toFixed(1)}`,
+      ].join(' ')
+    : '';
+
   $: deepLinkHref = buildFlightScoreDeepLink({
     dep: depInput,
     dest: destInput,
@@ -526,9 +804,13 @@
     store.on('overlay', onOverlayChange);
     store.on('product', onProductChange);
     singleclick.on(config.name, onMapSingleClick);
+    if (urlPrefill?.dep && urlPrefill?.dest) {
+      void refreshWeather();
+    }
   });
 
   onDestroy(() => {
+    stopSimulation();
     store.off('level', onLevelChange);
     store.off('timestamp', onTimestampChange);
     store.off('overlay', onOverlayChange);
@@ -542,7 +824,7 @@
   <header class="fs-header">
     <div>
       <h2 class="fs-title">FlightScore Preflight</h2>
-      <p class="fs-subtitle">Official METAR/TAF, PIREPs &amp; personal minimums</p>
+      <p class="fs-subtitle">Vertical profile, METAR/TAF, PIREPs &amp; minimums</p>
     </div>
     <button
       type="button"
@@ -704,7 +986,164 @@
     </div>
   {/if}
 
-  {#if windowSlots.length}
+  {#if weatherData && totalDistNm > 0}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <span class="fs-label">Simulate Flight (time-synced weather)</span>
+        <button type="button" class="fs-chip" class:fs-chip--active={simPlaying} on:click={handleToggleSimPlay}>
+          {simPlaying ? '⏸ Pause' : '▶ Play Flight'}
+        </button>
+      </div>
+      <input
+        class="fs-slider"
+        type="range"
+        min="0"
+        max="100"
+        step="5"
+        value={simProgressPct}
+        on:input={(e) => {
+          stopSimulation();
+          updateSimAtProgress(Number(e.currentTarget.value));
+        }}
+      />
+      {#if simStep}
+        <p class="fs-note fs-mono">
+          +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM remaining
+        </p>
+      {:else}
+        <p class="fs-note">Press Play or scrub to fly the route as Windy animates clouds &amp; radar.</p>
+      {/if}
+    </div>
+  {/if}
+
+  {#if verticalProfile}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <span class="fs-label">Vertical Route Cross-Section (Terrain, 0°C, Clouds &amp; PIREPs)</span>
+      </div>
+      <svg class="fs-svg" viewBox="0 0 280 135" role="img" aria-label="Vertical route cross-section">
+        <!-- Altitude grid lines -->
+        {#each [0, 5000, 10000, 15000] as altTick}
+          {#if altTick <= verticalProfile.maxAltFt}
+            <line
+              x1={PAD_L}
+              y1={pxY(altTick, verticalProfile.maxAltFt)}
+              x2={SVG_W - PAD_R}
+              y2={pxY(altTick, verticalProfile.maxAltFt)}
+              stroke="rgba(148,163,184,0.2)"
+              stroke-width="0.7"
+            />
+            <text
+              x={PAD_L - 3}
+              y={pxY(altTick, verticalProfile.maxAltFt) + 3}
+              text-anchor="end"
+              fill="#94a3b8"
+              font-size="7"
+            >
+              {altTick === 0 ? '0' : `${altTick / 1000}k`}
+            </text>
+          {/if}
+        {/each}
+
+        <!-- Cloud bands -->
+        {#each verticalProfile.samples as s}
+          {#if s.cloudBaseFt != null && s.cloudTopFt != null}
+            <rect
+              x={pxX(s.distNm, verticalProfile.totalDistNm) - 18}
+              y={pxY(s.cloudTopFt, verticalProfile.maxAltFt)}
+              width="36"
+              height={Math.max(4, pxY(s.cloudBaseFt, verticalProfile.maxAltFt) - pxY(s.cloudTopFt, verticalProfile.maxAltFt))}
+              rx="3"
+              fill="rgba(203,213,225,0.22)"
+            />
+          {/if}
+        {/each}
+
+        <!-- Terrain silhouette -->
+        <polygon points={terrainPoints} fill="#334155" stroke="#64748b" stroke-width="1" />
+
+        <!-- 0°C Freezing level -->
+        {#if freezingPoints}
+          <polyline
+            points={freezingPoints}
+            fill="none"
+            stroke="#38bdf8"
+            stroke-width="1.3"
+            stroke-dasharray="4 3"
+          />
+        {/if}
+
+        <!-- Planned cruise track -->
+        {#if cruiseTrackPoints}
+          <polyline
+            points={cruiseTrackPoints}
+            fill="none"
+            stroke="#f8fafc"
+            stroke-width="1.8"
+          />
+        {/if}
+
+        <!-- Projected corridor PIREPs -->
+        {#each verticalProfile.pireps as p}
+          <circle
+            cx={pxX(p.distNm, verticalProfile.totalDistNm)}
+            cy={pxY(p.altFt, verticalProfile.maxAltFt)}
+            r="3"
+            fill={p.kind === 'icing' ? '#0284c7' : p.kind === 'turbulence' ? '#f59e0b' : '#cbd5e1'}
+          />
+        {/each}
+
+        <!-- Station labels along X-axis -->
+        {#each verticalProfile.stationTicks as tick}
+          <text
+            x={pxX(tick.distNm, verticalProfile.totalDistNm)}
+            y={SVG_H - 5}
+            text-anchor="middle"
+            fill="#cbd5e1"
+            font-size="8"
+            font-weight="700"
+          >
+            {tick.icao}
+          </text>
+        {/each}
+      </svg>
+      <p class="fs-note">
+        White: Cruise ({cruiseAltFt.toLocaleString()} ft) · Dashed blue: 0°C · Gray: Clouds/Terrain · Dots: PIREPs ({verticalProfile.pireps.length})
+      </p>
+    </div>
+  {/if}
+
+  {#if sweetSpot && sweetSpot.slots.length}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <span class="fs-label">Sweet Spot Matrix (Time × Altitude · click cell to sync both)</span>
+      </div>
+      <div class="fs-matrix">
+        <div class="fs-matrix-row fs-matrix-head">
+          <span>Alt</span>
+          {#each sweetSpot.slots as sl}
+            <span class="fs-mono">{sl.labelZ}</span>
+          {/each}
+        </div>
+        {#each sweetSpot.altitudes as altFt, r}
+          <div class="fs-matrix-row">
+            <span class="fs-mono fs-matrix-alt">{altFt / 1000}k</span>
+            {#each sweetSpot.cells[r] as cell}
+              <button
+                type="button"
+                class="fs-matrix-cell"
+                data-band={cell.band}
+                title={`${cell.labelZ} @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
+                on:click={() => handleSelectSweetSpotCell(cell)}
+              >
+                {cell.isSweetSpot ? '★' : cell.icingCaution ? '❄' : '•'}
+              </button>
+            {/each}
+          </div>
+        {/each}
+      </div>
+    </div>
+  {:else if windowSlots.length}
     <div class="fs-card">
       <div class="fs-section-head">
         <span class="fs-label">Departure Window (click hour to sync Windy)</span>
@@ -754,17 +1193,36 @@
     </div>
   {/if}
 
-  {#if hazardsData}
+  {#if hazardsData || vfrAlternates.length}
     <div class="fs-card">
       <div class="fs-section-head">
         <span class="fs-label">
-          Corridor Hazards · {hazardsData.pireps.length} PIREP{hazardsData.pireps.length === 1 ? '' : 's'} · {hazardsData.sigmets.length} SIGMET/AIRMET
+          Corridor · {hazardsData?.pireps.length ?? 0} PIREP · {hazardsData?.sigmets.length ?? 0} SIGMET · {vfrAlternates.length} VFR Alt
         </span>
+      </div>
+      <div class="fs-row fs-wrap">
         <button type="button" class="fs-chip" class:fs-chip--active={showHazardsOnMap} on:click={handleToggleHazards}>
-          {showHazardsOnMap ? 'On Map' : 'Hidden'}
+          {showHazardsOnMap ? 'Hazards On Map' : 'Hazards Hidden'}
+        </button>
+        <button type="button" class="fs-chip" class:fs-chip--active={showAlternatesOnMap} on:click={handleToggleAlternates}>
+          {showAlternatesOnMap ? 'VFR Alternates On' : 'Show VFR Alternates'}
         </button>
       </div>
-      {#if hazardsData.sigmets.length}
+      {#if showAlternatesOnMap && vfrAlternates.length}
+        <div class="fs-alt-list">
+          {#each vfrAlternates as alt}
+            <button type="button" class="fs-alt-chip" on:click={() => handlePanToCoords(alt.lat, alt.lon)}>
+              <strong class="fs-mono">{alt.icao}</strong>
+              <span class="fs-note">
+                {alt.distanceFromRouteNm} NM ·
+                {alt.longestRunwayFt ? `${alt.longestRunwayFt.toLocaleString()} ft` : 'Rwy'} ·
+                {alt.crosswindKt != null ? `XW ${alt.crosswindKt}kt` : 'VFR'}
+              </span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+      {#if hazardsData?.sigmets.length}
         {#each hazardsData.sigmets.slice(0, 3) as sig}
           <p class="fs-note">
             <strong>{sig.hazard}</strong>
@@ -774,10 +1232,8 @@
             · {sig.rawText.slice(0, 90)}
           </p>
         {/each}
-      {:else if !hazardsData.pireps.length}
-        <p class="fs-note">No active PIREPs or SIGMETs/AIRMETs in route corridor.</p>
       {/if}
-      {#each hazardsData.pireps.slice(0, 3) as p}
+      {#each hazardsData?.pireps.slice(0, 3) ?? [] as p}
         <code class="fs-raw">{p.rawOb}</code>
       {/each}
     </div>
@@ -901,6 +1357,58 @@
     {/if}
   </div>
 
+  <div class="fs-card">
+    <span class="fs-label">Share &amp; Export</span>
+    <div class="fs-row fs-wrap">
+      <button
+        type="button"
+        class="fs-chip"
+        on:click={() => copyToClipboard(buildForeFlightRouteString(currentRouteCodes()), 'route string')}
+      >
+        Copy Route
+      </button>
+      <button
+        type="button"
+        class="fs-chip"
+        on:click={() =>
+          copyToClipboard(
+            buildPreflightShareText({
+              codes: currentRouteCodes(),
+              cruiseAltFt,
+              flightRules,
+              etdIso: currentEtdIso(),
+              totalDistNm,
+              assessment,
+              flightScoreUrl: deepLinkHref,
+            }),
+            'preflight summary',
+          )}
+      >
+        Copy Summary
+      </button>
+      <button
+        type="button"
+        class="fs-chip"
+        on:click={() =>
+          copyToClipboard(
+            buildWindyPluginShareUrl({
+              dep: depInput,
+              dest: destInput,
+              stops: parseStopsList(),
+              cruiseAltFt,
+              flightRules,
+            }),
+            'Windy share link',
+          )}
+      >
+        Copy Share Link
+      </button>
+    </div>
+    {#if copyFeedback}
+      <p class="fs-note">{copyFeedback}</p>
+    {/if}
+  </div>
+
   <a class="fs-cta" href={deepLinkHref} target="_blank" rel="noopener noreferrer">
     Open Full Briefing in FlightScore →
   </a>
@@ -1007,6 +1515,16 @@
     color: #f8fafc;
     font-size: 13px;
   }
+  .fs-slider {
+    width: 100%;
+    accent-color: #f8fafc;
+  }
+  .fs-svg {
+    width: 100%;
+    height: auto;
+    border-radius: 6px;
+    background: rgba(2, 6, 23, 0.65);
+  }
   .fs-mono {
     font-variant-numeric: tabular-nums;
   }
@@ -1084,6 +1602,46 @@
     color: #fecaca;
     font-size: 12px;
   }
+  .fs-matrix {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .fs-matrix-row {
+    display: grid;
+    grid-template-columns: 32px repeat(6, 1fr);
+    gap: 4px;
+    align-items: center;
+  }
+  .fs-matrix-head {
+    font-size: 10px;
+    color: #94a3b8;
+    text-align: center;
+  }
+  .fs-matrix-alt {
+    font-size: 10px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+  .fs-matrix-cell {
+    height: 24px;
+    border-radius: 4px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: #334155;
+    color: #f8fafc;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+  }
+  .fs-matrix-cell[data-band='Low Risk'] {
+    background: #166534;
+  }
+  .fs-matrix-cell[data-band='Moderate Risk'] {
+    background: #92400e;
+  }
+  .fs-matrix-cell[data-band='High Risk'] {
+    background: #991b1b;
+  }
   .fs-window-strip {
     display: flex;
     gap: 5px;
@@ -1153,6 +1711,23 @@
   }
   .fs-hw {
     color: #f87171;
+  }
+  .fs-alt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .fs-alt-chip {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    background: rgba(20, 83, 45, 0.35);
+    color: #dcfce7;
+    font-size: 11px;
+    cursor: pointer;
   }
   .fs-stations {
     display: flex;

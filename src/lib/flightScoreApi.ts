@@ -76,6 +76,32 @@ export async function fetchCorridorHazards(
   return (await res.json()) as CorridorHazardsResponse;
 }
 
+export interface CorridorAlternateCandidate {
+  airport: AirportSearchHit;
+  metar: Record<string, unknown>;
+}
+
+export interface CorridorAlternatesResponse {
+  fetchedAt: string;
+  alternates: CorridorAlternateCandidate[];
+}
+
+export async function fetchCorridorAlternates(
+  bbox: { minLat: number; minLon: number; maxLat: number; maxLon: number },
+  apiUrl = DEFAULT_WINDY_API_URL,
+): Promise<CorridorAlternatesResponse> {
+  const bboxStr = [
+    bbox.minLat.toFixed(3),
+    bbox.minLon.toFixed(3),
+    bbox.maxLat.toFixed(3),
+    bbox.maxLon.toFixed(3),
+  ].join(',');
+  const url = `${apiUrl}?action=corridor-alternates&bbox=${encodeURIComponent(bboxStr)}`;
+  const res = await fetch(url, { method: 'GET', credentials: 'omit' });
+  if (!res.ok) throw new Error(`Corridor alternates failed (HTTP ${res.status})`);
+  return (await res.json()) as CorridorAlternatesResponse;
+}
+
 export interface SharedRouteResponse {
   id: string;
   dep: string | null;

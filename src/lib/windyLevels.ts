@@ -49,6 +49,8 @@ export function formatWindyLevel(code: unknown): string {
 }
 
 export const WINDY_QUICK_OVERLAYS = [
+  { id: 'flightDangers', label: 'Flight Dangers' },
+  { id: 'icing', label: 'Icing' },
   { id: 'wind', label: 'Wind' },
   { id: 'clouds', label: 'Clouds' },
   { id: 'cbase', label: 'Cloud Base' },

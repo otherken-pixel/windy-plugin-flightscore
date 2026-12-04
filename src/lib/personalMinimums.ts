@@ -96,6 +96,7 @@ export type StationWeatherSourceTier =
 
 export interface StationEvaluation {
   icao: string;
+  evaluatedAtIso: string;
   flightCategory: FlightCategory | 'UNAVAILABLE';
   sourceTier: StationWeatherSourceTier;
   sourceBadge: string;
@@ -283,6 +284,7 @@ export function evaluateRoutePreview(
   cruiseAltFt?: number | null,
   stationModelForecasts?: Record<string, StationModelForecastInput>,
   nowEpochMs = Date.now(),
+  stationEtasIso?: Record<string, string>,
 ): RoutePreviewAssessment {
   const isIfr = flightRules === 'IFR';
   const etdMs = etdIso && Number.isFinite(Date.parse(etdIso)) ? Date.parse(etdIso) : nowEpochMs;
@@ -303,15 +305,18 @@ export function evaluateRoutePreview(
     const metar = st.metar;
     const rawMetar = typeof metar?.rawOb === 'string' ? metar.rawOb : null;
     const runways = st.airport?.runways ?? [];
+    const stEtdIso = stationEtasIso?.[st.icao] ?? etdIso ?? new Date(etdMs).toISOString();
+    const stEtdMs = Number.isFinite(Date.parse(stEtdIso)) ? Date.parse(stEtdIso) : etdMs;
+    const stIsFuture = stEtdMs > nowEpochMs + NEAR_TERM_METAR_MS;
 
-    // 1. Evaluate on-field TAF, falling back to nearby proxy TAF (<= 35 NM)
+    // 1. Evaluate on-field TAF, falling back to nearby proxy TAF (<= 35 NM) at this station's actual ETA
     let tafProxySource: { icao: string; distanceNm: number } | null = null;
     let effectiveTafObj = st.taf;
     let rawTaf = typeof st.taf?.rawTAF === 'string' ? st.taf.rawTAF : null;
-    let tafAtEtd = evaluateTafAtEtd(st.taf, etdIso, runways);
+    let tafAtEtd = evaluateTafAtEtd(st.taf, stEtdIso, runways);
 
     if (!tafAtEtd.covered && st.nearbyTaf?.taf) {
-      const proxyEval = evaluateTafAtEtd(st.nearbyTaf.taf, etdIso, runways);
+      const proxyEval = evaluateTafAtEtd(st.nearbyTaf.taf, stEtdIso, runways);
       if (proxyEval.covered) {
         tafAtEtd = proxyEval;
         effectiveTafObj = st.nearbyTaf.taf;
@@ -325,13 +330,13 @@ export function evaluateRoutePreview(
     }
     void effectiveTafObj;
 
-    // 2. Evaluate client-side Windy Model Outlook at ETD (if fetched)
+    // 2. Evaluate client-side Windy Model Outlook at this station's actual ETA (if fetched)
     const modelInput = stationModelForecasts?.[st.icao];
     const modelOutlook = modelInput
       ? evaluateWindyModelAtTime({
           forecastData: modelInput.forecastData,
           product: modelInput.product,
-          targetEpochMs: etdMs,
+          targetEpochMs: stEtdMs,
           runways,
           elevFt: st.airport?.elevFt ?? null,
         })
@@ -358,7 +363,7 @@ export function evaluateRoutePreview(
     let bestRunway: BestRunwayWindResult = metarBestRunway;
     let unavailableNotice: string | null = null;
 
-    if (!isFutureEtd && metar) {
+    if (!stIsFuture && metar) {
       // Near-term with official live METAR
       sourceTier = 'METAR';
       sourceBadge = tafProxySource
@@ -454,6 +459,7 @@ export function evaluateRoutePreview(
     allExceedances.push(...exceedances);
     evaluations.push({
       icao: st.icao,
+      evaluatedAtIso: new Date(stEtdMs).toISOString(),
       flightCategory,
       sourceTier,
       sourceBadge,

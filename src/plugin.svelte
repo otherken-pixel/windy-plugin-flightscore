@@ -36,6 +36,11 @@
     type ModelSnapshot,
   } from './lib/modelAgreement';
   import {
+    buildMultiLegNavLog,
+    formatShortUtcStamp,
+    type MultiLegNavLog,
+  } from './lib/multiLegNavLog';
+  import {
     DEFAULT_LOCAL_MINIMUMS,
     evaluateRoutePreview,
     loadLocalMinimums,
@@ -93,6 +98,12 @@
   let cruiseAltFt = urlPrefill?.cruiseAltFt ?? initialRoute?.cruiseAltFt ?? 6500;
   let tasKt = initialRoute?.tasKt ?? 115;
   let gph = initialRoute?.gph ?? 13.5;
+  let usableFuelGal = 60;
+  let turnTimeMin = 45;
+  let overnightStops: string[] = [];
+  let focusedLegIndex: number | null = null;
+  let navLog: MultiLegNavLog | null = null;
+  let legTailwindsKt: Record<number, number> = {};
   const defaultEtd = new Date(Math.ceil((Date.now() + 2 * 3600_000) / 1800_000) * 1800_000);
   let etdDateUtc = defaultEtd.toISOString().slice(0, 10);
   let etdTimeUtc = defaultEtd.toISOString().slice(11, 16);
@@ -118,9 +129,10 @@
   }
 
   const SECTIONS_KEY = 'fs_windy_sections_v1';
-  type SectionKey = 'sweetSpot' | 'altitude' | 'models' | 'corridor' | 'sync' | 'share';
+  type SectionKey = 'navlog' | 'sweetSpot' | 'altitude' | 'models' | 'corridor' | 'sync' | 'share';
   function loadSections(): Record<SectionKey, boolean> {
     const defaults: Record<SectionKey, boolean> = {
+      navlog: true,
       sweetSpot: true,
       altitude: true,
       models: true,
@@ -537,6 +549,16 @@
 
       if (weatherData) {
         const { totalNm } = summarizeRouteLegs(coords);
+        navLog = buildMultiLegNavLog({
+          coords,
+          etdEpochMs: targetMs,
+          tasKt,
+          gph,
+          usableFuelGal,
+          turnTimeMin,
+          overnightStops,
+          legTailwindsKt,
+        });
         assessment = evaluateRoutePreview(
           weatherData.stations,
           totalNm,
@@ -545,6 +567,8 @@
           etdIso,
           cruiseAltFt,
           stationModelForecasts,
+          Date.now(),
+          navLog.stationEtasIso,
         );
         windowSlots = evaluateDepartureWindow(
           weatherData.stations,
@@ -569,7 +593,20 @@
       return;
     }
 
-    const { points, totalDistNm: sampledTotalNm, stationTicks } = sampleRoutePoints(coords, 6);
+    // Focus vertical profile & altitude winds on the selected leg (or full route when All Route is active).
+    const activeLeg =
+      focusedLegIndex != null && navLog?.legs[focusedLegIndex] ? navLog.legs[focusedLegIndex] : null;
+    const profileCoords: RouteCoordPoint[] = activeLeg
+      ? [
+          { icao: activeLeg.from, lat: activeLeg.fromLat, lon: activeLeg.fromLon },
+          { icao: activeLeg.to, lat: activeLeg.toLat, lon: activeLeg.toLon },
+        ]
+      : coords;
+    const profileTargetMs = activeLeg
+      ? Math.round((activeLeg.depEpochMs + activeLeg.arrEpochMs) / 2)
+      : targetMs;
+
+    const { points, totalDistNm: sampledTotalNm, stationTicks } = sampleRoutePoints(profileCoords, 6);
     if (!points.length) return;
 
     try {
@@ -594,7 +631,7 @@
                 ? elevRaw.data
                 : 0;
           const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
-          const col = parseWindyProfileColumn(fcst, targetMs, terrainFt);
+          const col = parseWindyProfileColumn(fcst, profileTargetMs, terrainFt);
           return {
             fcst,
             sample: {
@@ -613,12 +650,12 @@
       const samples = results.map((r) => r.sample);
       const midForecast = results[Math.floor(results.length / 2)]?.fcst;
       const courseDeg = computeTrueCourseDeg(
-        coords[0].lat,
-        coords[0].lon,
-        coords[coords.length - 1].lat,
-        coords[coords.length - 1].lon,
+        profileCoords[0].lat,
+        profileCoords[0].lon,
+        profileCoords[profileCoords.length - 1].lat,
+        profileCoords[profileCoords.length - 1].lon,
       );
-      const windSamples = extractWindyPointWinds(midForecast, targetMs);
+      const windSamples = extractWindyPointWinds(midForecast, profileTargetMs);
       altitudeOptions = computeAltitudeOptions({
         samples: windSamples,
         trueCourseDeg: courseDeg,
@@ -627,8 +664,34 @@
         gph,
       });
 
-      // Multi-model agreement check at destination (strictly client-side in Windy)
-      const destPt = coords[coords.length - 1];
+      // Apply wind-adjusted tailwind to the focused leg (or all legs when viewing full route)
+      const cruiseRow = altitudeOptions.find((a) => a.altitudeFt === cruiseAltFt) ?? altitudeOptions[0];
+      if (cruiseRow && navLog && navLog.legs.length > 0) {
+        const nextTw = { ...legTailwindsKt };
+        if (activeLeg) {
+          nextTw[activeLeg.index] = cruiseRow.tailwindKt;
+        } else {
+          for (const leg of navLog.legs) {
+            if (nextTw[leg.index] == null) nextTw[leg.index] = cruiseRow.tailwindKt;
+          }
+        }
+        legTailwindsKt = nextTw;
+        navLog = buildMultiLegNavLog({
+          coords,
+          etdEpochMs: targetMs,
+          tasKt,
+          gph,
+          usableFuelGal,
+          turnTimeMin,
+          overnightStops,
+          legTailwindsKt,
+        });
+      }
+
+      // Multi-model agreement check at destination (or active leg destination) at actual arrival ETA
+      const destPt = profileCoords[profileCoords.length - 1];
+      const destEtaIso = navLog?.stationEtasIso[destPt.icao];
+      const destTargetMs = destEtaIso && Number.isFinite(Date.parse(destEtaIso)) ? Date.parse(destEtaIso) : profileTargetMs;
       const modelSnaps = (
         await Promise.all(
           COMPARISON_MODELS.map(async (m) => {
@@ -638,7 +701,7 @@
                 { lat: destPt.lat, lon: destPt.lon },
                 config.name,
               );
-              return extractModelSnapshot(m.product, m.label, f, targetMs);
+              return extractModelSnapshot(m.product, m.label, f, destTargetMs);
             } catch {
               return null;
             }
@@ -662,7 +725,7 @@
         turboBand: turboAltitudeBand,
       });
 
-      const projectedPireps = projectPirepsOntoProfile(coords, hazardsData?.pireps ?? []);
+      const projectedPireps = projectPirepsOntoProfile(profileCoords, hazardsData?.pireps ?? []);
       const maxFeatureAlt = Math.max(
         14000,
         cruiseAltFt + 3000,
@@ -687,6 +750,7 @@
     stopSimulation();
     if (!weatherData) {
       assessment = null;
+      navLog = null;
       windowSlots = [];
       sweetSpot = null;
       verticalProfile = null;
@@ -697,6 +761,19 @@
     const etdIso = currentEtdIso();
     const etdMs = etdIso ? Date.parse(etdIso) : Date.now();
     totalDistNm = totalNm;
+    if (focusedLegIndex != null && focusedLegIndex >= coords.length - 1) {
+      focusedLegIndex = null;
+    }
+    navLog = buildMultiLegNavLog({
+      coords,
+      etdEpochMs: etdMs,
+      tasKt,
+      gph,
+      usableFuelGal,
+      turnTimeMin,
+      overnightStops,
+      legTailwindsKt,
+    });
     assessment = evaluateRoutePreview(
       weatherData.stations,
       totalNm,
@@ -705,6 +782,8 @@
       etdIso,
       cruiseAltFt,
       stationModelForecasts,
+      Date.now(),
+      navLog.stationEtasIso,
     );
     windowSlots = evaluateDepartureWindow(
       weatherData.stations,
@@ -773,13 +852,42 @@
 
       const routeKey = coords.map((c) => c.icao).join('>');
       const shouldFit = Boolean(routeKey && routeKey !== lastFittedRouteKey);
-      if (shouldFit) lastFittedRouteKey = routeKey;
+      if (shouldFit) {
+        lastFittedRouteKey = routeKey;
+        focusedLegIndex = null;
+        legTailwindsKt = {};
+      }
       recomputeAssessment(shouldFit);
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
     } finally {
       loading = false;
     }
+  }
+
+  function handleSelectLegFocus(idx: number | null): void {
+    focusedLegIndex = idx;
+    if (idx != null && navLog?.legs[idx]) {
+      const leg = navLog.legs[idx];
+      store.set('timestamp', leg.depEpochMs);
+      fitMapToCoords([
+        { icao: leg.from, lat: leg.fromLat, lon: leg.fromLon },
+        { icao: leg.to, lat: leg.toLat, lon: leg.toLon },
+      ]);
+    } else {
+      fitMapToCoords(currentRouteCoords());
+    }
+    void refreshClientSideProfileAndWinds(currentRouteCoords());
+  }
+
+  function handleToggleOvernight(icao: string): void {
+    const code = icao.toUpperCase();
+    if (overnightStops.includes(code)) {
+      overnightStops = overnightStops.filter((s) => s !== code);
+    } else {
+      overnightStops = [...overnightStops, code];
+    }
+    recomputeAssessment(false);
   }
 
   function handleSwapRoute(): void {
@@ -1205,6 +1313,35 @@
       </div>
     </div>
 
+    <div class="fs-grid-2">
+      <div>
+        <label class="fs-label" for="fs-usable-fuel">Usable Fuel (gal)</label>
+        <input
+          id="fs-usable-fuel"
+          class="fs-input fs-mono"
+          type="number"
+          step="5"
+          min="0"
+          max="400"
+          bind:value={usableFuelGal}
+          on:change={() => recomputeAssessment(false)}
+        />
+      </div>
+      <div>
+        <label class="fs-label" for="fs-turn-min">Fuel Stop (min)</label>
+        <input
+          id="fs-turn-min"
+          class="fs-input fs-mono"
+          type="number"
+          step="15"
+          min="0"
+          max="240"
+          bind:value={turnTimeMin}
+          on:change={() => recomputeAssessment(false)}
+        />
+      </div>
+    </div>
+
     <div class="fs-field">
       <div class="fs-section-head">
         <label class="fs-label" for="fs-etd-date">Planned ETD (UTC)</label>
@@ -1293,6 +1430,80 @@
     </div>
   {/if}
 
+  {#if navLog && navLog.legs.length >= 2}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('navlog')}>
+          {openSections.navlog ? '▾' : '▸'} Multi-Leg NavLog · {navLog.legs.length} legs · {Math.floor(navLog.totalFlightMin / 60)}h{String(navLog.totalFlightMin % 60).padStart(2, '0')}m · {navLog.totalFuelGal}g
+        </button>
+      </div>
+      {#if openSections.navlog}
+        <div class="fs-row fs-wrap">
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={focusedLegIndex === null}
+            on:click={() => handleSelectLegFocus(null)}
+          >
+            All Route
+          </button>
+          {#each navLog.legs as leg}
+            <button
+              type="button"
+              class="fs-chip fs-mono"
+              class:fs-chip--active={focusedLegIndex === leg.index}
+              on:click={() => handleSelectLegFocus(leg.index)}
+            >
+              {leg.index + 1}: {leg.from}→{leg.to}
+            </button>
+          {/each}
+        </div>
+        <div class="fs-navlog-list">
+          {#each navLog.legs as leg}
+            <div class="fs-navlog-row" class:fs-navlog-row--active={focusedLegIndex === leg.index}>
+              <div class="fs-navlog-top">
+                <strong class="fs-mono">{leg.from}→{leg.to}</strong>
+                <span class="fs-mono fs-note">
+                  {leg.distanceNm} NM · {leg.groundspeedKt}kt · {Math.floor(leg.eteMin / 60)}h{String(leg.eteMin % 60).padStart(2, '0')}m
+                </span>
+              </div>
+              <div class="fs-navlog-meta">
+                <span class="fs-mono fs-note">
+                  ETA {leg.arrLabel}
+                  {#if leg.arrivalDaylight === 'NIGHT'}
+                    <span class="fs-warn"> · 🌙 Night</span>
+                  {:else if leg.arrivalDaylight === 'TWILIGHT'}
+                    <span class="fs-warn"> · 🌅 Twilight</span>
+                  {:else}
+                    <span> · ☀ Day</span>
+                  {/if}
+                </span>
+                <span class="fs-mono fs-note" class:fs-warn={leg.exceedsFuelRange}>
+                  {leg.fuelGal}g{#if leg.exceedsFuelRange} ⚠ (+{leg.reserveGal}g res &gt; {usableFuelGal}g){/if}
+                </span>
+              </div>
+              {#if leg.index < navLog.legs.length - 1}
+                <div class="fs-navlog-actions">
+                  <button
+                    type="button"
+                    class="fs-chip"
+                    class:fs-chip--active={leg.isOvernightAfter}
+                    on:click={() => handleToggleOvernight(leg.to)}
+                  >
+                    {leg.isOvernightAfter ? `🌙 Overnight @ ${leg.to}` : `+ Overnight @ ${leg.to}`}
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+        <p class="fs-note">
+          Each stop below is briefed at its progressed ETA. Click a leg chip to focus profile, winds &amp; timeline.
+        </p>
+      {/if}
+    </div>
+  {/if}
+
   {#if weatherData && totalDistNm > 0}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -1326,7 +1537,9 @@
   {#if verticalProfile}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Vertical Route Cross-Section (click to pan map &amp; altitude)</span>
+        <span class="fs-label">
+          Vertical Cross-Section{focusedLegIndex != null && navLog?.legs[focusedLegIndex] ? ` (${navLog.legs[focusedLegIndex].from}→${navLog.legs[focusedLegIndex].to})` : ''} (click to pan)
+        </span>
       </div>
       <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-noninteractive-element-interactions -->
       <svg
@@ -1680,6 +1893,11 @@
               <span class="fs-src-pill" data-src={st.sourceTier === 'MODEL' ? 'MODEL' : 'OFFICIAL'}>
                 {st.sourceBadge}
               </span>
+              {#if navLog && navLog.legs.length >= 2 && st.evaluatedAtIso}
+                <span class="fs-mono fs-eta-tag">
+                  @ {formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}
+                </span>
+              {/if}
             </div>
             <span class="fs-cat" style={`background:${CAT_COLOR[st.flightCategory] ?? '#94a3b8'}`}>
               {st.flightCategory}
@@ -2052,6 +2270,41 @@
     font-size: 8px;
     color: #64748b;
     letter-spacing: 0.02em;
+  }
+  .fs-navlog-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fs-navlog-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(2, 6, 23, 0.45);
+  }
+  .fs-navlog-row--active {
+    border-color: #f8fafc;
+    background: rgba(248, 250, 252, 0.1);
+  }
+  .fs-navlog-top,
+  .fs-navlog-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .fs-navlog-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 2px;
+  }
+  .fs-eta-tag {
+    font-size: 10px;
+    color: #94a3b8;
   }
   .fs-band-pill {
     font-size: 12px;

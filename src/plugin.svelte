@@ -195,6 +195,7 @@
   let windyProduct = String(store.get('product') ?? 'ecmwf');
 
   let routeLayers: WindyLeafletLayer[] = [];
+  let lastFittedRouteKey = '';
 
   const CAT_COLOR: Record<string, string> = {
     VFR: '#22c55e',
@@ -209,7 +210,7 @@
       .split(/[\s,]+/)
       .map((s) => s.trim().toUpperCase())
       .filter((s) => /^[A-Z0-9]{3,5}$/.test(s))
-      .slice(0, 4);
+      .slice(0, 6);
   }
 
   function currentRouteCodes(): string[] {
@@ -252,6 +253,39 @@
       clearInterval(simTimer);
       simTimer = null;
     }
+  }
+
+  function fitMapToCoords(coords: RouteCoordPoint[]): void {
+    if (coords.length >= 2) {
+      const lats = coords.map((c) => c.lat);
+      const lons = coords.map((c) => c.lon);
+      const isWide = typeof window !== 'undefined' && window.innerWidth > 768;
+      try {
+        map.fitBounds(
+          [
+            [Math.min(...lats), Math.min(...lons)],
+            [Math.max(...lats), Math.max(...lons)],
+          ],
+          {
+            paddingTopLeft: [60, 70],
+            paddingBottomRight: isWide ? [410, 150] : [60, 160],
+            maxZoom: 8,
+          },
+        );
+      } catch {
+        /* ignore */
+      }
+    } else if (coords.length === 1) {
+      try {
+        map.setView([coords[0].lat, coords[0].lon], 8);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function handleFitRoute(): void {
+    fitMapToCoords(currentRouteCoords());
   }
 
   function clearMapOverlay(): void {
@@ -466,26 +500,8 @@
       }
     }
 
-    if (fitToRoute && coords.length >= 2) {
-      const lats = coords.map((c) => c.lat);
-      const lons = coords.map((c) => c.lon);
-      try {
-        map.fitBounds(
-          [
-            [Math.min(...lats), Math.min(...lons)],
-            [Math.max(...lats), Math.max(...lons)],
-          ],
-          { padding: [60, 60] },
-        );
-      } catch {
-        /* ignore */
-      }
-    } else if (fitToRoute && coords.length === 1) {
-      try {
-        map.setView([coords[0].lat, coords[0].lon], 8);
-      } catch {
-        /* ignore */
-      }
+    if (fitToRoute) {
+      fitMapToCoords(coords);
     }
   }
 
@@ -755,7 +771,10 @@
         rawAlternateCandidates = [];
       }
 
-      recomputeAssessment(true);
+      const routeKey = coords.map((c) => c.icao).join('>');
+      const shouldFit = Boolean(routeKey && routeKey !== lastFittedRouteKey);
+      if (shouldFit) lastFittedRouteKey = routeKey;
+      recomputeAssessment(shouldFit);
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
     } finally {
@@ -1626,6 +1645,9 @@
         Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(0, 16)}Z
       </p>
       <div class="fs-row fs-wrap">
+        <button type="button" class="fs-chip" on:click={handleFitRoute}>
+          Fit Route
+        </button>
         <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
           Sync Alt ({targetWindyLevel.code})
         </button>

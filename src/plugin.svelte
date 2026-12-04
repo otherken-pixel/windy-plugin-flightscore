@@ -167,6 +167,7 @@
 
   let pickOnMapMode = false;
   let showHazardsOnMap = true;
+  let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
   let turboAltitudeBand = cruiseAltFt >= 11000;
   let lastMinFreezingFt: number | null = null;
@@ -266,31 +267,50 @@
     }
   }
 
+  function isFutureEtdForLiveHazards(): boolean {
+    const iso = currentEtdIso();
+    const ms = iso ? Date.parse(iso) : Date.now();
+    return Number.isFinite(ms) && ms > Date.now() + 6 * 3_600_000;
+  }
+
+  function shouldShowLivePirepsAndSigmets(): boolean {
+    if (!showHazardsOnMap || simPlaying) return false;
+    if (isFutureEtdForLiveHazards() && !forceLiveHazardsOnFuture) return false;
+    return true;
+  }
+
   function stopSimulation(): void {
+    const wasPlaying = simPlaying;
     simPlaying = false;
     if (simTimer) {
       clearInterval(simTimer);
       simTimer = null;
     }
+    if (wasPlaying) renderMapOverlay(false);
   }
 
   function fitMapToCoords(coords: RouteCoordPoint[]): void {
     if (coords.length >= 2) {
       const lats = coords.map((c) => c.lat);
       const lons = coords.map((c) => c.lon);
+      const minLat = Math.min(...lats);
+      const maxLat = Math.max(...lats);
+      const minLon = Math.min(...lons);
+      const maxLon = Math.max(...lons);
+      const latSpan = Math.max(0.6, maxLat - minLat);
+      const lonSpan = Math.max(0.8, maxLon - minLon);
       const isWide = typeof window !== 'undefined' && window.innerWidth > 768;
+      // Pad geographic bounds directly so Windy's map reliably frames the entire route
+      // clear of the right-hand plugin pane and bottom timeline.
+      const south = Math.max(-85, minLat - latSpan * 0.25);
+      const north = Math.min(85, maxLat + latSpan * 0.18);
+      const west = Math.max(-180, minLon - lonSpan * 0.12);
+      const east = Math.min(180, maxLon + lonSpan * (isWide ? 0.38 : 0.12));
       try {
-        map.fitBounds(
-          [
-            [Math.min(...lats), Math.min(...lons)],
-            [Math.max(...lats), Math.max(...lons)],
-          ],
-          {
-            paddingTopLeft: [60, 70],
-            paddingBottomRight: isWide ? [410, 150] : [60, 160],
-            maxZoom: 8,
-          },
-        );
+        map.fitBounds([
+          [south, west],
+          [north, east],
+        ]);
       } catch {
         /* ignore */
       }
@@ -347,11 +367,11 @@
     if (window.L && typeof window.L.divIcon === 'function' && typeof window.L.marker === 'function') {
       const icon = window.L.divIcon({
         className: 'fs-sim-ac-wrap',
-        html: `<div style="transform:rotate(${step.headingDeg - 90}deg);font-size:18px;line-height:1;color:#fde047;text-shadow:0 1px 4px rgba(0,0,0,0.85);">✈</div>`,
-        iconSize: [22, 22],
-        iconAnchor: [11, 11],
+        html: `<div style="width:30px;height:30px;border-radius:999px;background:#facc15;border:2px solid #0f172a;display:flex;align-items:center;justify-content:center;box-shadow:0 0 14px rgba(250,204,21,0.95);"><span style="transform:rotate(${step.headingDeg - 90}deg);font-size:18px;line-height:1;color:#0f172a;font-weight:900;">✈</span></div>`,
+        iconSize: [30, 30],
+        iconAnchor: [15, 15],
       });
-      simAircraftMarker = window.L.marker([step.lat, step.lon], { icon });
+      simAircraftMarker = window.L.marker([step.lat, step.lon], { icon, zIndexOffset: 2000 });
       simAircraftMarker.addTo(map);
     }
   }
@@ -364,6 +384,7 @@
     const coords = currentRouteCoords();
     if (coords.length < 2) return;
     simPlaying = true;
+    renderMapOverlay(false);
     if (simProgressPct >= 100) simProgressPct = 0;
     updateSimAtProgress(simProgressPct);
     simTimer = setInterval(() => {
@@ -382,8 +403,10 @@
     const L = window.L;
     const coords = currentRouteCoords();
 
-    // 1. Optional Corridor SIGMETs / G-AIRMETs polygons
-    if (showHazardsOnMap && hazardsData?.sigmets.length && typeof L.polygon === 'function') {
+    const showLive = shouldShowLivePirepsAndSigmets();
+
+    // 1. Optional Corridor SIGMETs / G-AIRMETs polygons (live reports — hidden for future ETD > 6h unless opted in)
+    if (showLive && hazardsData?.sigmets.length && typeof L.polygon === 'function') {
       for (const sig of hazardsData.sigmets) {
         const isIce = sig.hazard.includes('ICE');
         const isConv = sig.hazard.includes('CONV') || sig.hazard.includes('TS');
@@ -431,7 +454,7 @@
       polyline.addTo(map);
       routeLayers.push(polyline);
 
-      if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+      if (!simPlaying && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
         const { legs } = summarizeRouteLegs(coords);
         for (let i = 0; i < coords.length - 1; i++) {
           const midLat = (coords[i].lat + coords[i + 1].lat) / 2;
@@ -471,8 +494,8 @@
       }
     }
 
-    // 4. Optional PIREP pins
-    if (showHazardsOnMap && hazardsData?.pireps.length && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+    // 4. Optional PIREP pins (live reports — hidden for future ETD > 6h and during flight playback)
+    if (showLive && hazardsData?.pireps.length && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
       for (const p of hazardsData.pireps.slice(0, 20)) {
         const tag = p.icing ? `ICE ${p.icing}` : p.turbulence ? `TB ${p.turbulence}` : 'UA';
         const fl = p.altFt != null ? ` FL${String(Math.round(p.altFt / 100)).padStart(3, '0')}` : '';
@@ -740,7 +763,9 @@
         magneticCourseDeg: activeMagCourseDeg,
       });
 
-      const projectedPireps = projectPirepsOntoProfile(profileCoords, hazardsData?.pireps ?? []);
+      const projectedPireps = shouldShowLivePirepsAndSigmets()
+        ? projectPirepsOntoProfile(profileCoords, hazardsData?.pireps ?? [])
+        : [];
       const maxFeatureAlt = Math.max(
         14000,
         cruiseAltFt + 3000,
@@ -1429,6 +1454,11 @@
       >
         {pickOnMapMode ? 'Picking…' : 'Pick on map'}
       </button>
+      {#if weatherData}
+        <button type="button" class="fs-chip" on:click={handleFitRoute}>
+          Fit Route
+        </button>
+      {/if}
     </div>
 
     {#if recentRoutes.length}
@@ -1852,10 +1882,26 @@
           <button type="button" class="fs-chip" class:fs-chip--active={showHazardsOnMap} on:click={handleToggleHazards}>
             {showHazardsOnMap ? 'Hazards On Map' : 'Hazards Hidden'}
           </button>
+          {#if isFutureEtdForLiveHazards()}
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={forceLiveHazardsOnFuture}
+              on:click={() => {
+                forceLiveHazardsOnFuture = !forceLiveHazardsOnFuture;
+                renderMapOverlay(false);
+              }}
+            >
+              {forceLiveHazardsOnFuture ? 'Showing Current PIREPs' : 'Show Current PIREPs'}
+            </button>
+          {/if}
           <button type="button" class="fs-chip" class:fs-chip--active={showAlternatesOnMap} on:click={handleToggleAlternates}>
             {showAlternatesOnMap ? 'VFR Alternates On' : 'Show VFR Alternates'}
           </button>
         </div>
+        {#if isFutureEtdForLiveHazards() && !forceLiveHazardsOnFuture}
+          <p class="fs-note">Live PIREPs &amp; SIGMETs hidden for future ETD (&gt;6h out). Active TFRs remain shown.</p>
+        {/if}
         {#if hazardsData?.tfrs?.length}
           {#each hazardsData.tfrs.slice(0, 3) as tfr}
             <p class="fs-note fs-warn">

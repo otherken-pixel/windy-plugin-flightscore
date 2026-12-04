@@ -1,6 +1,6 @@
 {
   "name": "windy-plugin-flightscore",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "FlightScore Preflight for Windy.com — GA route weather, runway crosswinds, personal minimums, and FlightScore briefing handoff",
   "private": false,
   "type": "module",

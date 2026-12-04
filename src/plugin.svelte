@@ -29,6 +29,13 @@
   } from './lib/flightScoreApi';
   import { buildFlightSimStep, type FlightSimStep } from './lib/flightSimulation';
   import {
+    compareModelSnapshots,
+    COMPARISON_MODELS,
+    extractModelSnapshot,
+    type ModelAgreementSummary,
+    type ModelSnapshot,
+  } from './lib/modelAgreement';
+  import {
     DEFAULT_LOCAL_MINIMUMS,
     evaluateRoutePreview,
     loadLocalMinimums,
@@ -63,6 +70,7 @@
     projectPirepsOntoProfile,
     sampleRoutePoints,
     type ProfileSamplePoint,
+    type ProjectedPirep,
     type VerticalProfileModel,
   } from './lib/verticalProfile';
   import {
@@ -82,13 +90,46 @@
   let flightRules: 'VFR' | 'IFR' = urlPrefill?.flightRules ?? initialRoute?.flightRules ?? 'VFR';
   let cruiseAltFt = urlPrefill?.cruiseAltFt ?? initialRoute?.cruiseAltFt ?? 6500;
   let tasKt = initialRoute?.tasKt ?? 115;
+  let gph = initialRoute?.gph ?? 13.5;
   let etdLocalInput = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 16);
+
+  const SECTIONS_KEY = 'fs_windy_sections_v1';
+  type SectionKey = 'sweetSpot' | 'altitude' | 'models' | 'corridor' | 'sync' | 'share';
+  function loadSections(): Record<SectionKey, boolean> {
+    const defaults: Record<SectionKey, boolean> = {
+      sweetSpot: true,
+      altitude: true,
+      models: true,
+      corridor: true,
+      sync: true,
+      share: false,
+    };
+    try {
+      const raw = localStorage.getItem(SECTIONS_KEY);
+      if (!raw) return defaults;
+      return { ...defaults, ...(JSON.parse(raw) as Partial<Record<SectionKey, boolean>>) };
+    } catch {
+      return defaults;
+    }
+  }
+  let openSections: Record<SectionKey, boolean> = loadSections();
+  function toggleSection(key: SectionKey): void {
+    openSections = { ...openSections, [key]: !openSections[key] };
+    try {
+      localStorage.setItem(SECTIONS_KEY, JSON.stringify(openSections));
+    } catch {
+      /* ignore */
+    }
+  }
 
   let pickOnMapMode = false;
   let showHazardsOnMap = true;
   let showAlternatesOnMap = false;
   let turboAltitudeBand = cruiseAltFt >= 11000;
   let lastMinFreezingFt: number | null = null;
+  let selectedPirep: ProjectedPirep | null = null;
+  let profileClickStatus: string | null = null;
+  let modelAgreement: ModelAgreementSummary | null = null;
   let loading = false;
   let errorMsg: string | null = null;
   let copyFeedback: string | null = null;
@@ -285,6 +326,24 @@
       }
     }
 
+    // 1b. Optional FAA TFR polygons
+    if (showHazardsOnMap && hazardsData?.tfrs?.length && typeof L.polygon === 'function') {
+      for (const tfr of hazardsData.tfrs) {
+        try {
+          const poly = L.polygon(tfr.rings, {
+            color: '#ef4444',
+            weight: 2,
+            fillColor: '#ef4444',
+            fillOpacity: 0.22,
+          });
+          poly.addTo(map);
+          routeLayers.push(poly);
+        } catch {
+          /* ignore malformed TFR polygon */
+        }
+      }
+    }
+
     // 2. Route polyline + leg distance/course midpoint tags
     if (coords.length >= 2) {
       const polyline = L.polyline(
@@ -463,7 +522,28 @@
         trueCourseDeg: courseDeg,
         routeDistNm: sampledTotalNm || 50,
         tasKt,
+        gph,
       });
+
+      // Multi-model agreement check at destination (strictly client-side in Windy)
+      const destPt = coords[coords.length - 1];
+      const modelSnaps = (
+        await Promise.all(
+          COMPARISON_MODELS.map(async (m) => {
+            try {
+              const f = await getPointForecastData(
+                m.product,
+                { lat: destPt.lat, lon: destPt.lon },
+                config.name,
+              );
+              return extractModelSnapshot(m.product, m.label, f, targetMs);
+            } catch {
+              return null;
+            }
+          }),
+        )
+      ).filter((s): s is ModelSnapshot => s !== null);
+      modelAgreement = compareModelSnapshots(modelSnaps);
 
       const minFrz = samples.reduce<number | null>(
         (min, s) =>
@@ -552,6 +632,7 @@
         cruiseAltFt,
         flightRules,
         tasKt,
+        gph,
       });
 
       const coords = currentRouteCoords();
@@ -592,7 +673,38 @@
     cruiseAltFt = r.cruiseAltFt;
     flightRules = r.flightRules;
     tasKt = r.tasKt || 115;
+    if (r.gph != null) gph = r.gph;
     void refreshWeather();
+  }
+
+  function handleSelectModel(product: string): void {
+    store.set('product', product);
+  }
+
+  function handleProfileSvgClick(ev: MouseEvent): void {
+    if (!verticalProfile) return;
+    const svg = ev.currentTarget as SVGSVGElement;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const xSvg = ((ev.clientX - rect.left) / rect.width) * SVG_W;
+    const ySvg = ((ev.clientY - rect.top) / rect.height) * SVG_H;
+    const fracX = Math.min(1, Math.max(0, (xSvg - PAD_L) / (SVG_W - PAD_L - PAD_R)));
+    const fracY = Math.min(1, Math.max(0, (SVG_H - PAD_B - ySvg) / (SVG_H - PAD_T - PAD_B)));
+    const clickedAltFt = Math.round((fracY * verticalProfile.maxAltFt) / 500) * 500;
+    const coords = currentRouteCoords();
+    const etdIso = currentEtdIso();
+    const step = buildFlightSimStep({
+      coords,
+      progress01: fracX,
+      etdEpochMs: etdIso ? Date.parse(etdIso) : Date.now(),
+      totalEteMin: 60,
+    });
+    if (step) {
+      map.setView([step.lat, step.lon], 8);
+    }
+    const lvl = altitudeFtToWindyLevel(clickedAltFt);
+    store.set('level', lvl.code);
+    profileClickStatus = `Jumped map to ${Math.round(fracX * verticalProfile.totalDistNm)} NM · ${clickedAltFt.toLocaleString()} ft (${lvl.code})`;
   }
 
   function handleSelectWindowSlot(slot: DepartureWindowSlot): void {
@@ -909,7 +1021,7 @@
       <input id="fs-stops" class="fs-input fs-mono" bind:value={stopsInput} placeholder="KUES, KBUU" />
     </div>
 
-    <div class="fs-grid-3">
+    <div class="fs-grid-4">
       <div>
         <label class="fs-label" for="fs-alt">Alt (ft)</label>
         <input
@@ -924,7 +1036,7 @@
         />
       </div>
       <div>
-        <label class="fs-label" for="fs-tas">TAS (kt)</label>
+        <label class="fs-label" for="fs-tas">TAS</label>
         <input
           id="fs-tas"
           class="fs-input fs-mono"
@@ -933,6 +1045,19 @@
           min="55"
           max="350"
           bind:value={tasKt}
+          on:change={() => recomputeAssessment(false)}
+        />
+      </div>
+      <div>
+        <label class="fs-label" for="fs-gph">GPH</label>
+        <input
+          id="fs-gph"
+          class="fs-input fs-mono"
+          type="number"
+          step="0.5"
+          min="3"
+          max="80"
+          bind:value={gph}
           on:change={() => recomputeAssessment(false)}
         />
       </div>
@@ -1035,9 +1160,16 @@
   {#if verticalProfile}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Vertical Route Cross-Section (Terrain, 0°C, Clouds &amp; PIREPs)</span>
+        <span class="fs-label">Vertical Route Cross-Section (click to pan map &amp; altitude)</span>
       </div>
-      <svg class="fs-svg" viewBox="0 0 280 135" role="img" aria-label="Vertical route cross-section">
+      <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-noninteractive-element-interactions -->
+      <svg
+        class="fs-svg fs-svg--interactive"
+        viewBox="0 0 280 135"
+        role="img"
+        aria-label="Vertical route cross-section"
+        on:click={handleProfileSvgClick}
+      >
         <!-- Altitude grid lines -->
         {#each [0, 5000, 10000, 15000, 20000] as altTick}
           {#if altTick <= verticalProfile.maxAltFt}
@@ -1099,13 +1231,20 @@
           />
         {/if}
 
-        <!-- Projected corridor PIREPs -->
+        <!-- Projected corridor PIREPs (click dot to inspect) -->
         {#each verticalProfile.pireps as p}
+          <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
           <circle
             cx={pxX(p.distNm, verticalProfile.totalDistNm)}
             cy={pxY(p.altFt, verticalProfile.maxAltFt)}
-            r="3"
+            r={selectedPirep === p ? 4.5 : 3.2}
             fill={p.kind === 'icing' ? '#0284c7' : p.kind === 'turbulence' ? '#f59e0b' : '#cbd5e1'}
+            stroke={selectedPirep === p ? '#ffffff' : 'none'}
+            stroke-width="1.2"
+            style="cursor:pointer"
+            on:click|stopPropagation={() => {
+              selectedPirep = selectedPirep === p ? null : p;
+            }}
           />
         {/each}
 
@@ -1124,15 +1263,57 @@
         {/each}
       </svg>
       <p class="fs-note">
-        White: Cruise ({cruiseAltFt.toLocaleString()} ft) · Dashed blue: 0°C · Gray: Clouds/Terrain · Dots: PIREPs ({verticalProfile.pireps.length})
+        White: Cruise ({cruiseAltFt.toLocaleString()} ft) · Dashed blue: 0°C · Gray: Clouds/Terrain · Click dot to read PIREP ({verticalProfile.pireps.length})
       </p>
+      {#if profileClickStatus}
+        <p class="fs-note fs-mono">{profileClickStatus}</p>
+      {/if}
+      {#if selectedPirep}
+        <div class="fs-pirep-inspect">
+          <div class="fs-section-head">
+            <strong class="fs-mono">{selectedPirep.label} @ {selectedPirep.altFt.toLocaleString()} ft ({selectedPirep.distNm} NM)</strong>
+            <button type="button" class="fs-link-btn" on:click={() => (selectedPirep = null)}>Close</button>
+          </div>
+          <code class="fs-raw">{selectedPirep.rawOb}</code>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if modelAgreement && modelAgreement.models.length}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('models')}>
+          {openSections.models ? '▾' : '▸'} Model Agreement ({modelAgreement.status === 'diverge' ? 'Diverge' : modelAgreement.status === 'agree' ? 'Agree' : 'Partial'})
+        </button>
+      </div>
+      {#if openSections.models}
+        <p class="fs-note" class:fs-warn={modelAgreement.status === 'diverge'}>{modelAgreement.headline}</p>
+        <div class="fs-alt-table">
+          {#each modelAgreement.models as m}
+            <button
+              type="button"
+              class="fs-alt-row"
+              class:fs-alt-row--active={windyProduct === m.product}
+              on:click={() => handleSelectModel(m.product)}
+            >
+              <span class="fs-alt-ft">{m.label}</span>
+              <span class="fs-mono">{m.windSpeedKt != null ? `${String(m.windDirDeg ?? 0).padStart(3, '0')}°/${m.windSpeedKt}kt` : '—'}</span>
+              <span class="fs-mono">{m.cloudBaseFt != null ? `CB ${m.cloudBaseFt}ft` : 'CB —'}</span>
+              <span class="fs-mono">{m.precipMm != null ? `${m.precipMm}mm` : '0mm'}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 
   {#if sweetSpot && sweetSpot.slots.length}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Sweet Spot (Time × Alt)</span>
+        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sweetSpot')}>
+          {openSections.sweetSpot ? '▾' : '▸'} Sweet Spot (Time × Alt)
+        </button>
         <button
           type="button"
           class="fs-chip"
@@ -1142,30 +1323,32 @@
           {turboAltitudeBand ? 'Turbo/O2 (11k–17k)' : 'Standard (5k–11k)'}
         </button>
       </div>
-      <div class="fs-matrix">
-        <div class="fs-matrix-row fs-matrix-head">
-          <span>Alt</span>
-          {#each sweetSpot.slots as sl}
-            <span class="fs-mono">{sl.labelZ}</span>
-          {/each}
-        </div>
-        {#each sweetSpot.altitudes as altFt, r}
-          <div class="fs-matrix-row">
-            <span class="fs-mono fs-matrix-alt">{altFt / 1000}k</span>
-            {#each sweetSpot.cells[r] as cell}
-              <button
-                type="button"
-                class="fs-matrix-cell"
-                data-band={cell.band}
-                title={`${cell.labelZ} @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
-                on:click={() => handleSelectSweetSpotCell(cell)}
-              >
-                {cell.isSweetSpot ? '★' : cell.icingCaution ? '❄' : '•'}
-              </button>
+      {#if openSections.sweetSpot}
+        <div class="fs-matrix">
+          <div class="fs-matrix-row fs-matrix-head">
+            <span>Alt</span>
+            {#each sweetSpot.slots as sl}
+              <span class="fs-mono">{sl.labelZ}</span>
             {/each}
           </div>
-        {/each}
-      </div>
+          {#each sweetSpot.altitudes as altFt, r}
+            <div class="fs-matrix-row">
+              <span class="fs-mono fs-matrix-alt">{altFt / 1000}k</span>
+              {#each sweetSpot.cells[r] as cell}
+                <button
+                  type="button"
+                  class="fs-matrix-cell"
+                  data-band={cell.band}
+                  title={`${cell.labelZ} @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
+                  on:click={() => handleSelectSweetSpotCell(cell)}
+                >
+                  {cell.isSweetSpot ? '★' : cell.icingCaution ? '❄' : '•'}
+                </button>
+              {/each}
+            </div>
+          {/each}
+        </div>
+      {/if}
     </div>
   {:else if windowSlots.length}
     <div class="fs-card">
@@ -1192,102 +1375,122 @@
   {#if altitudeOptions.length}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Altitude Winds &amp; ETE (click to sync Windy level)</span>
+        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('altitude')}>
+          {openSections.altitude ? '▾' : '▸'} Altitude Winds, ETE &amp; Fuel ({gph} GPH)
+        </button>
       </div>
-      <div class="fs-alt-table">
-        {#each altitudeOptions as row}
-          <button
-            type="button"
-            class="fs-alt-row"
-            class:fs-alt-row--active={row.altitudeFt === cruiseAltFt}
-            on:click={() => handleSelectAltitudeRow(row)}
-          >
-            <span class="fs-mono fs-alt-ft">{row.altitudeFt.toLocaleString()} ft</span>
-            <span class="fs-mono">{String(row.windDirDeg).padStart(3, '0')}°/{row.windSpeedKt}kt</span>
-            <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
-              {row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt}kt
-            </span>
-            <span class="fs-mono">
-              {Math.floor(row.eteMinutes / 60)}h {String(row.eteMinutes % 60).padStart(2, '0')}m
-              {#if row.isFastest}★{/if}
-            </span>
-          </button>
-        {/each}
-      </div>
+      {#if openSections.altitude}
+        <div class="fs-alt-table">
+          {#each altitudeOptions as row}
+            <button
+              type="button"
+              class="fs-alt-row"
+              class:fs-alt-row--active={row.altitudeFt === cruiseAltFt}
+              title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With 45m reserve: ${row.totalWithReserveGal} gal` : ''}
+              on:click={() => handleSelectAltitudeRow(row)}
+            >
+              <span class="fs-mono fs-alt-ft">{row.altitudeFt.toLocaleString()} ft</span>
+              <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
+                {row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt}kt
+              </span>
+              <span class="fs-mono">
+                {Math.floor(row.eteMinutes / 60)}h{String(row.eteMinutes % 60).padStart(2, '0')}m{#if row.isFastest}★{/if}
+              </span>
+              <span class="fs-mono">
+                {row.tripFuelGal != null ? `${row.tripFuelGal}g` : `${row.windSpeedKt}kt`}
+              </span>
+            </button>
+          {/each}
+        </div>
+        <p class="fs-note">Fuel shows trip burn; hover row for +45m reserve total.</p>
+      {/if}
     </div>
   {/if}
 
   {#if hazardsData || vfrAlternates.length}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">
-          Corridor · {hazardsData?.pireps.length ?? 0} PIREP · {hazardsData?.sigmets.length ?? 0} SIGMET · {vfrAlternates.length} VFR Alt
-        </span>
-      </div>
-      <div class="fs-row fs-wrap">
-        <button type="button" class="fs-chip" class:fs-chip--active={showHazardsOnMap} on:click={handleToggleHazards}>
-          {showHazardsOnMap ? 'Hazards On Map' : 'Hazards Hidden'}
-        </button>
-        <button type="button" class="fs-chip" class:fs-chip--active={showAlternatesOnMap} on:click={handleToggleAlternates}>
-          {showAlternatesOnMap ? 'VFR Alternates On' : 'Show VFR Alternates'}
+        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('corridor')}>
+          {openSections.corridor ? '▾' : '▸'} Corridor · {hazardsData?.tfrs?.length ?? 0} TFR · {hazardsData?.pireps.length ?? 0} PIREP · {hazardsData?.sigmets.length ?? 0} SIGMET · {vfrAlternates.length} Alt
         </button>
       </div>
-      {#if showAlternatesOnMap && vfrAlternates.length}
-        <div class="fs-alt-list">
-          {#each vfrAlternates as alt}
-            <button type="button" class="fs-alt-chip" on:click={() => handlePanToCoords(alt.lat, alt.lon)}>
-              <strong class="fs-mono">{alt.icao}</strong>
-              <span class="fs-note">
-                {alt.distanceFromRouteNm} NM ·
-                {alt.longestRunwayFt ? `${alt.longestRunwayFt.toLocaleString()} ft` : 'Rwy'} ·
-                {alt.crosswindKt != null ? `XW ${alt.crosswindKt}kt` : 'VFR'}
-              </span>
-            </button>
-          {/each}
+      {#if openSections.corridor}
+        <div class="fs-row fs-wrap">
+          <button type="button" class="fs-chip" class:fs-chip--active={showHazardsOnMap} on:click={handleToggleHazards}>
+            {showHazardsOnMap ? 'Hazards On Map' : 'Hazards Hidden'}
+          </button>
+          <button type="button" class="fs-chip" class:fs-chip--active={showAlternatesOnMap} on:click={handleToggleAlternates}>
+            {showAlternatesOnMap ? 'VFR Alternates On' : 'Show VFR Alternates'}
+          </button>
         </div>
-      {/if}
-      {#if hazardsData?.sigmets.length}
-        {#each hazardsData.sigmets.slice(0, 3) as sig}
-          <p class="fs-note">
-            <strong>{sig.hazard}</strong>
-            {#if sig.minAltFt != null || sig.maxAltFt != null}
-              ({sig.minAltFt ?? 'SFC'}–{sig.maxAltFt ?? 'UNL'} ft)
-            {/if}
-            · {sig.rawText.slice(0, 90)}
-          </p>
+        {#if hazardsData?.tfrs?.length}
+          {#each hazardsData.tfrs.slice(0, 3) as tfr}
+            <p class="fs-note fs-warn">
+              <strong>TFR {tfr.notamId}</strong>{tfr.state ? ` (${tfr.state})` : ''}: {tfr.title}
+            </p>
+          {/each}
+        {/if}
+        {#if showAlternatesOnMap && vfrAlternates.length}
+          <div class="fs-alt-list">
+            {#each vfrAlternates as alt}
+              <button type="button" class="fs-alt-chip" on:click={() => handlePanToCoords(alt.lat, alt.lon)}>
+                <strong class="fs-mono">{alt.icao}</strong>
+                <span class="fs-note">
+                  {alt.distanceFromRouteNm} NM ·
+                  {alt.longestRunwayFt ? `${alt.longestRunwayFt.toLocaleString()} ft` : 'Rwy'} ·
+                  {alt.crosswindKt != null ? `XW ${alt.crosswindKt}kt` : 'VFR'}
+                </span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#if hazardsData?.sigmets.length}
+          {#each hazardsData.sigmets.slice(0, 3) as sig}
+            <p class="fs-note">
+              <strong>{sig.hazard}</strong>
+              {#if sig.minAltFt != null || sig.maxAltFt != null}
+                ({sig.minAltFt ?? 'SFC'}–{sig.maxAltFt ?? 'UNL'} ft)
+              {/if}
+              · {sig.rawText.slice(0, 90)}
+            </p>
+          {/each}
+        {/if}
+        {#each hazardsData?.pireps.slice(0, 3) ?? [] as p}
+          <code class="fs-raw">{p.rawOb}</code>
         {/each}
       {/if}
-      {#each hazardsData?.pireps.slice(0, 3) ?? [] as p}
-        <code class="fs-raw">{p.rawOb}</code>
-      {/each}
     </div>
   {/if}
 
   <div class="fs-card">
     <div class="fs-section-head">
-      <span class="fs-label">Windy Map Sync (explicit click only)</span>
+      <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sync')}>
+        {openSections.sync ? '▾' : '▸'} Windy Map Sync (explicit click only)
+      </button>
     </div>
-    <p class="fs-note fs-mono">
-      Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(0, 16)}Z
-    </p>
-    <div class="fs-row fs-wrap">
-      <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
-        Sync Alt ({targetWindyLevel.code})
-      </button>
-      <button type="button" class="fs-chip" on:click={handleSyncEtd}>
-        Jump to ETD
-      </button>
-      {#each WINDY_QUICK_OVERLAYS as ov}
-        <button
-          type="button"
-          class="fs-chip"
-          class:fs-chip--active={windyOverlay === ov.id}
-          on:click={() => handleSelectOverlay(ov.id)}
-        >
-          {ov.label}
+    {#if openSections.sync}
+      <p class="fs-note fs-mono">
+        Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(0, 16)}Z
+      </p>
+      <div class="fs-row fs-wrap">
+        <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
+          Sync Alt ({targetWindyLevel.code})
         </button>
-      {/each}
-    </div>
+        <button type="button" class="fs-chip" on:click={handleSyncEtd}>
+          Jump to ETD
+        </button>
+        {#each WINDY_QUICK_OVERLAYS as ov}
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={windyOverlay === ov.id}
+            on:click={() => handleSelectOverlay(ov.id)}
+          >
+            {ov.label}
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   {#if assessment?.stations.length}
@@ -1382,54 +1585,60 @@
   </div>
 
   <div class="fs-card">
-    <span class="fs-label">Share &amp; Export</span>
-    <div class="fs-row fs-wrap">
-      <button
-        type="button"
-        class="fs-chip"
-        on:click={() => copyToClipboard(buildForeFlightRouteString(currentRouteCodes()), 'route string')}
-      >
-        Copy Route
-      </button>
-      <button
-        type="button"
-        class="fs-chip"
-        on:click={() =>
-          copyToClipboard(
-            buildPreflightShareText({
-              codes: currentRouteCodes(),
-              cruiseAltFt,
-              flightRules,
-              etdIso: currentEtdIso(),
-              totalDistNm,
-              assessment,
-              flightScoreUrl: deepLinkHref,
-            }),
-            'preflight summary',
-          )}
-      >
-        Copy Summary
-      </button>
-      <button
-        type="button"
-        class="fs-chip"
-        on:click={() =>
-          copyToClipboard(
-            buildWindyPluginShareUrl({
-              dep: depInput,
-              dest: destInput,
-              stops: parseStopsList(),
-              cruiseAltFt,
-              flightRules,
-            }),
-            'Windy share link',
-          )}
-      >
-        Copy Share Link
+    <div class="fs-section-head">
+      <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('share')}>
+        {openSections.share ? '▾' : '▸'} Share &amp; Export
       </button>
     </div>
-    {#if copyFeedback}
-      <p class="fs-note">{copyFeedback}</p>
+    {#if openSections.share}
+      <div class="fs-row fs-wrap">
+        <button
+          type="button"
+          class="fs-chip"
+          on:click={() => copyToClipboard(buildForeFlightRouteString(currentRouteCodes()), 'route string')}
+        >
+          Copy Route
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          on:click={() =>
+            copyToClipboard(
+              buildPreflightShareText({
+                codes: currentRouteCodes(),
+                cruiseAltFt,
+                flightRules,
+                etdIso: currentEtdIso(),
+                totalDistNm,
+                assessment,
+                flightScoreUrl: deepLinkHref,
+              }),
+              'preflight summary',
+            )}
+        >
+          Copy Summary
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          on:click={() =>
+            copyToClipboard(
+              buildWindyPluginShareUrl({
+                dep: depInput,
+                dest: destInput,
+                stops: parseStopsList(),
+                cruiseAltFt,
+                flightRules,
+              }),
+              'Windy share link',
+            )}
+        >
+          Copy Share Link
+        </button>
+      </div>
+      {#if copyFeedback}
+        <p class="fs-note">{copyFeedback}</p>
+      {/if}
     {/if}
   </div>
 
@@ -1505,10 +1714,33 @@
     grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
-  .fs-grid-3 {
+  .fs-grid-4 {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
-    gap: 6px;
+    grid-template-columns: 1.1fr 0.85fr 0.85fr 0.9fr;
+    gap: 5px;
+  }
+  .fs-svg--interactive {
+    cursor: crosshair;
+  }
+  .fs-pirep-inspect {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+    border-radius: 6px;
+    background: rgba(2, 6, 23, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    font-size: 11px;
+  }
+  .fs-collapse-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    color: #cbd5e1;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
   }
   .fs-field {
     display: flex;

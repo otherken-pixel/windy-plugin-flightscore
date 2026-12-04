@@ -13,6 +13,7 @@ export interface SavedWindyRoute {
   cruiseAltFt: number;
   flightRules: 'VFR' | 'IFR';
   tasKt: number;
+  gph?: number;
   savedAt: number;
 }
 
@@ -49,6 +50,7 @@ export function rememberRecentRoute(route: Omit<SavedWindyRoute, 'savedAt'>): Sa
       cruiseAltFt: route.cruiseAltFt,
       flightRules: route.flightRules,
       tasKt: route.tasKt,
+      ...(route.gph != null ? { gph: route.gph } : {}),
       savedAt: Date.now(),
     },
     ...existing,

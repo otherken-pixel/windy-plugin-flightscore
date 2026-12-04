@@ -52,12 +52,22 @@ export interface CorridorSigmet {
   rings: [number, number][][];
 }
 
+export interface CorridorTfr {
+  notamId: string;
+  title: string;
+  legal: string | null;
+  state: string | null;
+  rings: [number, number][][];
+}
+
 export interface CorridorHazardsResponse {
   fetchedAt: string;
   pireps: CorridorPirep[];
   sigmets: CorridorSigmet[];
+  tfrs?: CorridorTfr[];
   pirepUnavailableReason: string | null;
   sigmetUnavailableReason: string | null;
+  tfrUnavailableReason?: string | null;
 }
 
 export async function fetchCorridorHazards(

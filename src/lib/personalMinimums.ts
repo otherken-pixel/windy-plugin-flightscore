@@ -1,7 +1,12 @@
 /**
  * Local personal minimums & FlightScore risk-band preview evaluation.
  *
- * Uses `@flightscore/scoring-core` directly for band cutoffs (80/50) and weather scoring.
+ * Uses a transparent 3-tier weather waterfall at the pilot's selected ETD:
+ *   1. Official on-field METAR (near-term) / TAF (when ETD is inside TAF horizon)
+ *   2. Nearby Proxy TAF (<= 35 NM) for non-TAF GA airports within TAF horizon
+ *   3. Client-side Windy Model Outlook (ECMWF/GFS/NAM/HRRR) beyond TAF range or during AWC outages
+ *
+ * Uses `@flightscore/scoring-core` directly for band cutoffs (80/50) and official METAR scoring.
  * Never exposes a numeric 0-100 score to the UI — only band + headline limiter + exceedances.
  */
 
@@ -26,6 +31,10 @@ import {
   evaluateStationDensityAltitude,
   type DensityAltitudeResult,
 } from './densityAltitude';
+import {
+  evaluateWindyModelAtTime,
+  type WindyModelStationOutlook,
+} from './windyModelOutlook';
 
 export const WINDY_MINIMUMS_STORAGE_KEY = 'fs_windy_minimums_v1';
 
@@ -47,6 +56,12 @@ export const DEFAULT_LOCAL_MINIMUMS: LocalPersonalMinimums = {
   maxWindKt: 20,
 };
 
+export interface NearbyTafPayload {
+  icao: string;
+  distanceNm: number;
+  taf: Record<string, unknown>;
+}
+
 export interface StationWeatherPayload {
   icao: string;
   airport: {
@@ -62,35 +77,64 @@ export interface StationWeatherPayload {
   } | null;
   metar: Record<string, unknown> | null;
   taf: Record<string, unknown> | null;
+  nearbyTaf?: NearbyTafPayload | null;
   metarUnavailableReason: string | null;
   tafUnavailableReason: string | null;
 }
 
+export interface StationModelForecastInput {
+  product: string;
+  forecastData: unknown;
+}
+
+export type StationWeatherSourceTier =
+  | 'METAR'
+  | 'TAF'
+  | 'NEARBY_TAF'
+  | 'MODEL'
+  | 'UNAVAILABLE';
+
 export interface StationEvaluation {
   icao: string;
   flightCategory: FlightCategory | 'UNAVAILABLE';
+  sourceTier: StationWeatherSourceTier;
+  sourceBadge: string;
   ceilingFt: number | null;
   visibilitySm: number | null;
   windKt: number | null;
   gustKt: number | null;
   rawMetar: string | null;
   rawTaf: string | null;
+  tafProxySource: { icao: string; distanceNm: number } | null;
   bestRunway: BestRunwayWindResult;
   tafAtEtd: TafAtEtdEvaluation;
+  modelOutlook: WindyModelStationOutlook | null;
   densityAltitude: DensityAltitudeResult;
   exceedances: string[];
   unavailableNotice: string | null;
 }
 
 export type PreviewBandLabel = 'Low Risk' | 'Moderate Risk' | 'High Risk' | 'Unavailable';
+export type RouteOutlookSource = 'OFFICIAL' | 'MIXED' | 'MODEL' | 'UNAVAILABLE';
 
 export interface RoutePreviewAssessment {
   band: PreviewBandLabel;
   headlineLimiter: string;
+  outlookSource: RouteOutlookSource;
+  outlookSourceLabel: string;
   stations: StationEvaluation[];
   allExceedances: string[];
   missingWeatherCount: number;
 }
+
+const NEAR_TERM_METAR_MS = 3 * 3_600_000;
+
+const CAT_SEVERITY: Record<string, number> = {
+  VFR: 0,
+  MVFR: 1,
+  IFR: 2,
+  LIFR: 3,
+};
 
 function parseVisSm(vis: unknown): number | null {
   if (typeof vis === 'number' && Number.isFinite(vis)) return vis;
@@ -145,9 +189,90 @@ export function saveLocalMinimums(minimums: LocalPersonalMinimums): void {
   }
 }
 
+function evaluateTafMinimums(
+  label: string,
+  tafAtEtd: TafAtEtdEvaluation,
+  flightRules: 'VFR' | 'IFR',
+  minimums: LocalPersonalMinimums,
+): string[] {
+  const out: string[] = [];
+  if (!tafAtEtd.covered) return out;
+  const isIfr = flightRules === 'IFR';
+  const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
+  const minVis = isIfr ? minimums.ifrVisibilitySm : minimums.vfrVisibilitySm;
+
+  if (tafAtEtd.ceilingFt != null && tafAtEtd.ceilingFt < minCeil) {
+    out.push(
+      `${label}: Ceiling ${tafAtEtd.ceilingFt.toLocaleString()} ft below ${minCeil.toLocaleString()} ft ${flightRules} minimum`,
+    );
+  }
+  if (tafAtEtd.visibilitySm != null && tafAtEtd.visibilitySm < minVis) {
+    out.push(
+      `${label}: Visibility ${tafAtEtd.visibilitySm} SM below ${minVis} SM ${flightRules} minimum`,
+    );
+  }
+  const tafPeakWind = Math.max(tafAtEtd.windKt ?? 0, tafAtEtd.gustKt ?? 0);
+  if (tafPeakWind > minimums.maxWindKt) {
+    out.push(`${label}: Wind/gust ${tafPeakWind} kt exceeds ${minimums.maxWindKt} kt minimum`);
+  }
+  if (tafAtEtd.bestRunway?.available && tafAtEtd.bestRunway.crosswindKt != null) {
+    const tafXwind = Math.max(
+      tafAtEtd.bestRunway.crosswindKt,
+      tafAtEtd.bestRunway.gustCrosswindKt ?? 0,
+    );
+    if (tafXwind > minimums.maxCrosswindKt) {
+      out.push(
+        `${label}: Crosswind ${tafXwind} kt on Rwy ${tafAtEtd.bestRunway.runwayEnd} exceeds ${minimums.maxCrosswindKt} kt minimum`,
+      );
+    }
+  }
+  return out;
+}
+
+function evaluateModelMinimums(
+  icao: string,
+  model: WindyModelStationOutlook,
+  flightRules: 'VFR' | 'IFR',
+  minimums: LocalPersonalMinimums,
+): string[] {
+  const out: string[] = [];
+  if (!model.available) return out;
+  const isIfr = flightRules === 'IFR';
+  const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
+  const prefix = `${icao} (${model.modelLabel} @ ETD)`;
+
+  if (model.freezingPrecip) {
+    out.push(`${prefix}: Freezing precipitation / icing risk`);
+  }
+  if (model.convectiveRisk) {
+    out.push(`${prefix}: Convective / thunderstorm potential`);
+  }
+  if (model.ceilingFt != null && model.ceilingFt < minCeil) {
+    out.push(
+      `${prefix}: Est. ceiling ${model.ceilingFt.toLocaleString()} ft below ${minCeil.toLocaleString()} ft ${flightRules} minimum`,
+    );
+  }
+  const peakWind = Math.max(model.windKt ?? 0, model.gustKt ?? 0);
+  if (peakWind > minimums.maxWindKt) {
+    out.push(`${prefix}: Wind/gust ${peakWind} kt exceeds ${minimums.maxWindKt} kt minimum`);
+  }
+  if (model.bestRunway?.available && model.bestRunway.crosswindKt != null) {
+    const xw = Math.max(model.bestRunway.crosswindKt, model.bestRunway.gustCrosswindKt ?? 0);
+    if (xw > minimums.maxCrosswindKt) {
+      out.push(
+        `${prefix}: Crosswind ${xw} kt on Rwy ${model.bestRunway.runwayEnd} exceeds ${minimums.maxCrosswindKt} kt minimum`,
+      );
+    }
+  }
+  if (model.fogRisk) {
+    out.push(`${prefix}: Narrow temp/dewpoint spread (${model.spreadC}°C) — fog/mist risk`);
+  }
+  return out;
+}
+
 /**
- * Evaluate official route METAR/TAF + runway geometry against local personal minimums
- * and `@flightscore/scoring-core`. Returns only bands and limiters (no numeric score).
+ * Evaluate route weather at ETD using the 3-tier waterfall (Official METAR/TAF -> Nearby Proxy TAF -> Windy Model).
+ * Returns only bands and limiters (no numeric score).
  */
 export function evaluateRoutePreview(
   stations: StationWeatherPayload[],
@@ -156,171 +281,318 @@ export function evaluateRoutePreview(
   minimums: LocalPersonalMinimums,
   etdIso?: string | null,
   cruiseAltFt?: number | null,
+  stationModelForecasts?: Record<string, StationModelForecastInput>,
+  nowEpochMs = Date.now(),
 ): RoutePreviewAssessment {
   const isIfr = flightRules === 'IFR';
+  const etdMs = etdIso && Number.isFinite(Date.parse(etdIso)) ? Date.parse(etdIso) : nowEpochMs;
+  const isFutureEtd = etdMs > nowEpochMs + NEAR_TERM_METAR_MS;
+
   const wxStations: WxStation[] = [];
   const evaluations: StationEvaluation[] = [];
   const allExceedances: string[] = [];
   let missingWeatherCount = 0;
+  let officialCount = 0;
+  let modelCount = 0;
+  let modelLabelUsed: string | null = null;
+
+  const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
+  const minVis = isIfr ? minimums.ifrVisibilitySm : minimums.vfrVisibilitySm;
 
   for (const st of stations) {
     const metar = st.metar;
     const rawMetar = typeof metar?.rawOb === 'string' ? metar.rawOb : null;
-    const rawTaf = typeof st.taf?.rawTAF === 'string' ? st.taf.rawTAF : null;
     const runways = st.airport?.runways ?? [];
+
+    // 1. Evaluate on-field TAF, falling back to nearby proxy TAF (<= 35 NM)
+    let tafProxySource: { icao: string; distanceNm: number } | null = null;
+    let effectiveTafObj = st.taf;
+    let rawTaf = typeof st.taf?.rawTAF === 'string' ? st.taf.rawTAF : null;
+    let tafAtEtd = evaluateTafAtEtd(st.taf, etdIso, runways);
+
+    if (!tafAtEtd.covered && st.nearbyTaf?.taf) {
+      const proxyEval = evaluateTafAtEtd(st.nearbyTaf.taf, etdIso, runways);
+      if (proxyEval.covered) {
+        tafAtEtd = proxyEval;
+        effectiveTafObj = st.nearbyTaf.taf;
+        rawTaf =
+          typeof st.nearbyTaf.taf.rawTAF === 'string' ? st.nearbyTaf.taf.rawTAF : rawTaf;
+        tafProxySource = {
+          icao: st.nearbyTaf.icao,
+          distanceNm: st.nearbyTaf.distanceNm,
+        };
+      }
+    }
+    void effectiveTafObj;
+
+    // 2. Evaluate client-side Windy Model Outlook at ETD (if fetched)
+    const modelInput = stationModelForecasts?.[st.icao];
+    const modelOutlook = modelInput
+      ? evaluateWindyModelAtTime({
+          forecastData: modelInput.forecastData,
+          product: modelInput.product,
+          targetEpochMs: etdMs,
+          runways,
+          elevFt: st.airport?.elevFt ?? null,
+        })
+      : null;
+
     const wind = extractMetarWind(metar);
-    const bestRunway = evaluateBestRunwayWind(runways, wind);
-    const tafAtEtd = evaluateTafAtEtd(st.taf, etdIso, runways);
+    const metarBestRunway = evaluateBestRunwayWind(runways, wind);
     const densityAltitude = evaluateStationDensityAltitude({
       elevFt: st.airport?.elevFt,
       metar,
       cruiseAltFt: cruiseAltFt ?? null,
     });
+
     const exceedances: string[] = [];
 
-    const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
-    const minVis = isIfr ? minimums.ifrVisibilitySm : minimums.vfrVisibilitySm;
+    // Decide primary ETD weather source tier for this station
+    let sourceTier: StationWeatherSourceTier = 'UNAVAILABLE';
+    let sourceBadge = 'Unavailable';
+    let flightCategory: FlightCategory | 'UNAVAILABLE' = 'UNAVAILABLE';
+    let ceilingFt: number | null = null;
+    let visibilitySm: number | null = null;
+    let windKt: number | null = null;
+    let gustKt: number | null = null;
+    let bestRunway: BestRunwayWindResult = metarBestRunway;
+    let unavailableNotice: string | null = null;
 
-    if (tafAtEtd.covered) {
-      if (tafAtEtd.ceilingFt != null && tafAtEtd.ceilingFt < minCeil) {
+    if (!isFutureEtd && metar) {
+      // Near-term with official live METAR
+      sourceTier = 'METAR';
+      sourceBadge = tafProxySource
+        ? `METAR · TAF via ${tafProxySource.icao} (${tafProxySource.distanceNm} NM)`
+        : tafAtEtd.covered
+          ? 'METAR + TAF'
+          : 'METAR';
+      officialCount += 1;
+
+      const normalized = metarToStation(metar, st.icao);
+      if (normalized) wxStations.push(normalized);
+
+      flightCategory = deriveFlightCategory(
+        metar as { fltCat?: string; visib?: string | null; sky?: Array<{ cover?: string; base?: number }> | null },
+      );
+      ceilingFt = parseCeilingFt(metar.sky);
+      visibilitySm = parseVisSm(metar.visib);
+      windKt = wind.speedKt;
+      gustKt = wind.gustKt;
+
+      if (ceilingFt != null && ceilingFt < minCeil) {
         exceedances.push(
-          `${st.icao} (TAF @ ETD): Ceiling ${tafAtEtd.ceilingFt.toLocaleString()} ft below ${minCeil.toLocaleString()} ft ${flightRules} minimum`,
+          `${st.icao}: Ceiling ${ceilingFt.toLocaleString()} ft below ${minCeil.toLocaleString()} ft ${flightRules} minimum`,
         );
       }
-      if (tafAtEtd.visibilitySm != null && tafAtEtd.visibilitySm < minVis) {
+      if (visibilitySm != null && visibilitySm < minVis) {
         exceedances.push(
-          `${st.icao} (TAF @ ETD): Visibility ${tafAtEtd.visibilitySm} SM below ${minVis} SM ${flightRules} minimum`,
+          `${st.icao}: Visibility ${visibilitySm} SM below ${minVis} SM ${flightRules} minimum`,
         );
       }
-      const tafPeakWind = Math.max(tafAtEtd.windKt ?? 0, tafAtEtd.gustKt ?? 0);
-      if (tafPeakWind > minimums.maxWindKt) {
+      const peakWind = Math.max(wind.speedKt ?? 0, wind.gustKt ?? 0);
+      if (peakWind > minimums.maxWindKt) {
         exceedances.push(
-          `${st.icao} (TAF @ ETD): Wind/gust ${tafPeakWind} kt exceeds ${minimums.maxWindKt} kt minimum`,
+          `${st.icao}: Wind/gust ${peakWind} kt exceeds ${minimums.maxWindKt} kt minimum`,
         );
       }
-      if (tafAtEtd.bestRunway?.available && tafAtEtd.bestRunway.crosswindKt != null) {
-        const tafXwind = Math.max(
-          tafAtEtd.bestRunway.crosswindKt,
-          tafAtEtd.bestRunway.gustCrosswindKt ?? 0,
+      if (metarBestRunway.available && metarBestRunway.crosswindKt != null) {
+        const peakXwind = Math.max(
+          metarBestRunway.crosswindKt,
+          metarBestRunway.gustCrosswindKt ?? 0,
         );
-        if (tafXwind > minimums.maxCrosswindKt) {
+        if (peakXwind > minimums.maxCrosswindKt) {
           exceedances.push(
-            `${st.icao} (TAF @ ETD): Crosswind ${tafXwind} kt on Rwy ${tafAtEtd.bestRunway.runwayEnd} exceeds ${minimums.maxCrosswindKt} kt minimum`,
+            `${st.icao}: Crosswind ${peakXwind} kt on Rwy ${metarBestRunway.runwayEnd} exceeds ${minimums.maxCrosswindKt} kt minimum`,
           );
         }
       }
-    }
-
-    if (!metar) {
-      missingWeatherCount += 1;
-      allExceedances.push(...exceedances);
-      evaluations.push({
-        icao: st.icao,
-        flightCategory: 'UNAVAILABLE',
-        ceilingFt: null,
-        visibilitySm: null,
-        windKt: null,
-        gustKt: null,
-        rawMetar: null,
-        rawTaf,
-        bestRunway,
-        tafAtEtd,
-        densityAltitude,
-        exceedances,
-        unavailableNotice: st.metarUnavailableReason ?? 'METAR unavailable',
-      });
-      continue;
-    }
-
-    const normalized = metarToStation(metar, st.icao);
-    if (normalized) wxStations.push(normalized);
-
-    const cat = deriveFlightCategory(
-      metar as { fltCat?: string; visib?: string | null; sky?: Array<{ cover?: string; base?: number }> | null },
-    );
-    const ceilingFt = parseCeilingFt(metar.sky);
-    const visibilitySm = parseVisSm(metar.visib);
-
-    if (ceilingFt != null && ceilingFt < minCeil) {
-      exceedances.push(
-        `${st.icao}: Ceiling ${ceilingFt.toLocaleString()} ft below ${minCeil.toLocaleString()} ft ${flightRules} minimum`,
-      );
-    }
-    if (visibilitySm != null && visibilitySm < minVis) {
-      exceedances.push(`${st.icao}: Visibility ${visibilitySm} SM below ${minVis} SM ${flightRules} minimum`);
-    }
-
-    const peakWind = Math.max(wind.speedKt ?? 0, wind.gustKt ?? 0);
-    if (peakWind > minimums.maxWindKt) {
-      exceedances.push(`${st.icao}: Wind/gust ${peakWind} kt exceeds ${minimums.maxWindKt} kt minimum`);
-    }
-
-    if (bestRunway.available && bestRunway.crosswindKt != null) {
-      const peakXwind = Math.max(bestRunway.crosswindKt, bestRunway.gustCrosswindKt ?? 0);
-      if (peakXwind > minimums.maxCrosswindKt) {
-        exceedances.push(
-          `${st.icao}: Crosswind ${peakXwind} kt on Rwy ${bestRunway.runwayEnd} exceeds ${minimums.maxCrosswindKt} kt minimum`,
-        );
+      if (tafAtEtd.covered) {
+        const tafLabel = tafProxySource
+          ? `${st.icao} (TAF via ${tafProxySource.icao})`
+          : `${st.icao} (TAF @ ETD)`;
+        exceedances.push(...evaluateTafMinimums(tafLabel, tafAtEtd, flightRules, minimums));
       }
+    } else if (tafAtEtd.covered) {
+      // Future ETD (or missing METAR) covered by on-field TAF or nearby proxy TAF
+      sourceTier = tafProxySource ? 'NEARBY_TAF' : 'TAF';
+      sourceBadge = tafProxySource
+        ? `TAF via ${tafProxySource.icao} (${tafProxySource.distanceNm} NM)`
+        : 'TAF @ ETD';
+      officialCount += 1;
+
+      flightCategory = tafAtEtd.flightCategory ?? 'UNAVAILABLE';
+      ceilingFt = tafAtEtd.ceilingFt;
+      visibilitySm = tafAtEtd.visibilitySm;
+      windKt = tafAtEtd.windKt;
+      gustKt = tafAtEtd.gustKt;
+      if (tafAtEtd.bestRunway) bestRunway = tafAtEtd.bestRunway;
+
+      const tafLabel = tafProxySource
+        ? `${st.icao} (TAF via ${tafProxySource.icao})`
+        : `${st.icao} (TAF @ ETD)`;
+      exceedances.push(...evaluateTafMinimums(tafLabel, tafAtEtd, flightRules, minimums));
+    } else if (modelOutlook?.available) {
+      // Beyond TAF range, non-TAF airport with no nearby TAF, or AWC outage -> Windy Model Outlook
+      sourceTier = 'MODEL';
+      sourceBadge = `Model (${modelOutlook.modelLabel})`;
+      modelCount += 1;
+      modelLabelUsed = modelOutlook.modelLabel;
+
+      flightCategory = modelOutlook.flightCategory ?? 'VFR';
+      ceilingFt = modelOutlook.ceilingFt;
+      visibilitySm = null; // Explicitly unreported by model — never fake "10 SM"
+      windKt = modelOutlook.windKt;
+      gustKt = modelOutlook.gustKt;
+      if (modelOutlook.bestRunway) bestRunway = modelOutlook.bestRunway;
+
+      exceedances.push(...evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums));
+    } else {
+      missingWeatherCount += 1;
+      unavailableNotice = st.metarUnavailableReason ?? st.tafUnavailableReason ?? 'Weather unavailable';
     }
 
     allExceedances.push(...exceedances);
     evaluations.push({
       icao: st.icao,
-      flightCategory: cat,
+      flightCategory,
+      sourceTier,
+      sourceBadge,
       ceilingFt,
       visibilitySm,
-      windKt: wind.speedKt,
-      gustKt: wind.gustKt,
+      windKt,
+      gustKt,
       rawMetar,
       rawTaf,
+      tafProxySource,
       bestRunway,
       tafAtEtd,
+      modelOutlook,
       densityAltitude,
       exceedances,
-      unavailableNotice: null,
+      unavailableNotice,
     });
   }
 
-  if (!wxStations.length) {
+  // Determine route-level source provenance
+  const coveredEvaluations = evaluations.filter((e) => e.sourceTier !== 'UNAVAILABLE');
+  if (!coveredEvaluations.length) {
     return {
       band: 'Unavailable',
-      headlineLimiter: 'Official METAR weather unavailable for route stations',
+      headlineLimiter: 'Official weather and model outlook unavailable for route stations',
+      outlookSource: 'UNAVAILABLE',
+      outlookSourceLabel: 'Unavailable',
       stations: evaluations,
       allExceedances,
       missingWeatherCount,
     };
   }
 
-  const scored = scoreRouteWeather(wxStations, Math.max(10, routeDistNm), isIfr);
-  if (!scored) {
-    return {
-      band: 'Unavailable',
-      headlineLimiter: 'Unable to evaluate route weather',
-      stations: evaluations,
-      allExceedances,
-      missingWeatherCount,
-    };
-  }
+  const outlookSource: RouteOutlookSource =
+    officialCount > 0 && modelCount === 0
+      ? 'OFFICIAL'
+      : officialCount === 0 && modelCount > 0
+        ? 'MODEL'
+        : 'MIXED';
 
-  let band: RiskBand = riskBandFromScore(scored.score);
-  let headlineLimiter =
-    scored.limiters?.headline?.label ?? scored.limitingFactor ?? 'Conditions within weather preview limits';
+  const outlookSourceLabel =
+    outlookSource === 'OFFICIAL'
+      ? isFutureEtd
+        ? 'Official TAF Outlook'
+        : 'Official METAR / TAF'
+      : outlookSource === 'MODEL'
+        ? `Windy Model Outlook (${modelLabelUsed ?? 'ECMWF'})`
+        : `Mixed Official + ${modelLabelUsed ?? 'Model'} Outlook`;
 
-  // Personal minimums exceedance never lets the preview read Low Risk.
-  if (allExceedances.length > 0) {
-    if (band === 'low') {
-      band = 'moderate';
+  // Path A: Near-term official METAR scoring via `@flightscore/scoring-core`
+  if (!isFutureEtd && wxStations.length > 0) {
+    const scored = scoreRouteWeather(wxStations, Math.max(10, routeDistNm), isIfr);
+    if (scored) {
+      let band: RiskBand = riskBandFromScore(scored.score);
+      let headlineLimiter =
+        scored.limiters?.headline?.label ??
+        scored.limitingFactor ??
+        'Conditions within weather preview limits';
+
+      // Check if any model-only station introduces severe hazards
+      const hasSevereModelHazard = evaluations.some(
+        (e) =>
+          e.sourceTier === 'MODEL' &&
+          (e.modelOutlook?.freezingPrecip ||
+            e.modelOutlook?.convectiveRisk ||
+            (!isIfr && (e.flightCategory === 'IFR' || e.flightCategory === 'LIFR')) ||
+            (isIfr && e.flightCategory === 'LIFR')),
+      );
+      if (hasSevereModelHazard) {
+        band = 'high';
+      }
+
+      if (allExceedances.length > 0) {
+        if (band === 'low') band = 'moderate';
+        headlineLimiter = allExceedances[0];
+      } else if (missingWeatherCount > 0 && band === 'low') {
+        band = 'moderate';
+        headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
+      }
+
+      return {
+        band: riskBandLabel(band) as PreviewBandLabel,
+        headlineLimiter,
+        outlookSource,
+        outlookSourceLabel,
+        stations: evaluations,
+        allExceedances,
+        missingWeatherCount,
+      };
     }
+  }
+
+  // Path B: Future ETD (TAF / Nearby TAF / Windy Model) or AWC METAR fallback evaluation
+  let worstSeverity = 0;
+  let worstCat = 'VFR';
+  let hasSevereHazard = false;
+
+  for (const ev of coveredEvaluations) {
+    const sev = CAT_SEVERITY[ev.flightCategory] ?? 0;
+    if (sev > worstSeverity) {
+      worstSeverity = sev;
+      worstCat = ev.flightCategory;
+    }
+    if (ev.sourceTier === 'MODEL' && (ev.modelOutlook?.freezingPrecip || ev.modelOutlook?.convectiveRisk)) {
+      hasSevereHazard = true;
+    }
+  }
+
+  let band: PreviewBandLabel = 'Low Risk';
+  let headlineLimiter =
+    outlookSource === 'MODEL'
+      ? `${worstCat} model outlook (${modelLabelUsed ?? 'ECMWF'}) — within minimums`
+      : `${worstCat} forecast at ETD — within minimums`;
+
+  if (hasSevereHazard) {
+    band = 'High Risk';
+    headlineLimiter = allExceedances[0] ?? 'Severe convective or freezing precip risk in model outlook';
+  } else if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
+    band = 'High Risk';
+    headlineLimiter = allExceedances[0] ?? `${worstCat} conditions forecast for VFR flight`;
+  } else if (isIfr && worstCat === 'LIFR') {
+    band = 'High Risk';
+    headlineLimiter = allExceedances[0] ?? 'LIFR conditions forecast along route';
+  } else if (allExceedances.length > 0) {
+    band = allExceedances.length >= 2 ? 'High Risk' : 'Moderate Risk';
     headlineLimiter = allExceedances[0];
-  } else if (missingWeatherCount > 0 && band === 'low') {
-    band = 'moderate';
-    headlineLimiter = `Missing official METAR at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
+  } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
+    band = 'Moderate Risk';
+    headlineLimiter = `${worstCat} conditions forecast at ETD`;
+  } else if (missingWeatherCount > 0) {
+    band = 'Moderate Risk';
+    headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
   }
 
   return {
-    band: riskBandLabel(band) as PreviewBandLabel,
+    band,
     headlineLimiter,
+    outlookSource,
+    outlookSourceLabel,
     stations: evaluations,
     allExceedances,
     missingWeatherCount,

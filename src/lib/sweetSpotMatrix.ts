@@ -4,7 +4,7 @@
  */
 
 import type { AltitudeOptionRow } from './altitudeOptimizer';
-import type { DepartureWindowSlot } from './departureWindow';
+import type { DepartureWindowSlot, WindowSlotSourceKind } from './departureWindow';
 import type { PreviewBandLabel } from './personalMinimums';
 import { altitudeFtToWindyLevel } from './windyLevels';
 
@@ -12,6 +12,8 @@ export interface SweetSpotCell {
   epochMs: number;
   iso: string;
   labelZ: string;
+  dateLabel: string;
+  sourceKind: WindowSlotSourceKind;
   altitudeFt: number;
   levelCode: string;
   band: PreviewBandLabel;
@@ -75,6 +77,8 @@ export function buildSweetSpotMatrix(params: {
         epochMs: slot.epochMs,
         iso: slot.iso,
         labelZ: slot.labelZ,
+        dateLabel: slot.dateLabel,
+        sourceKind: slot.sourceKind,
         altitudeFt: altFt,
         levelCode,
         band,

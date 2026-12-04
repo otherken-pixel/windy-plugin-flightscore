@@ -1,18 +1,16 @@
 {
   "name": "windy-plugin-flightscore",
-  "version": "0.4.1",
-  "description": "FlightScore Preflight for Windy.com — GA route weather, runway crosswinds, departure windows, PIREPs/SIGMETs, personal minimums, and FlightScore briefing handoff",
+  "version": "0.5.0",
+  "description": "FlightScore Preflight for Windy.com — GA route weather, runway crosswinds, personal minimums, and FlightScore briefing handoff",
   "private": false,
   "type": "module",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/otherken-pixel/windy-plugin-flightscore.git"
-  },
   "scripts": {
     "start": "SERVE=1 rollup -c -w",
     "build": "rollup -c",
     "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    
   },
   "devDependencies": {
     "@windycom/plugin-devtools": "^1.0.0",

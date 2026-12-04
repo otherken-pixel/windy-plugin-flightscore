@@ -1,16 +1,31 @@
 /**
- * Computes a 24-hour departure-window strip (every 2 hours) from official route TAFs
- * against the pilot's local personal minimums. Clicking a slot jumps Windy's timeline.
+ * Computes a departure-window strip (every 2 hours) anchored near the pilot's selected ETD,
+ * using the 3-tier waterfall per station and hour:
+ *   1. Official on-field TAF
+ *   2. Nearby Proxy TAF (<= 35 NM)
+ *   3. Client-side Windy Model Outlook (ECMWF/GFS/NAM/HRRR) beyond TAF range
+ *
+ * Clicking a slot jumps Windy's timeline to that timestamp.
  */
 
-import type { LocalPersonalMinimums, PreviewBandLabel, StationWeatherPayload } from './personalMinimums';
+import type {
+  LocalPersonalMinimums,
+  PreviewBandLabel,
+  StationModelForecastInput,
+  StationWeatherPayload,
+} from './personalMinimums';
 import { evaluateTafAtEtd } from './tafAtEtd';
+import { evaluateWindyModelAtTime } from './windyModelOutlook';
+
+export type WindowSlotSourceKind = 'TAF' | 'PROXY_TAF' | 'MODEL' | 'UNAVAILABLE';
 
 export interface DepartureWindowSlot {
   epochMs: number;
   iso: string;
   labelZ: string;
+  dateLabel: string;
   band: PreviewBandLabel;
+  sourceKind: WindowSlotSourceKind;
   limiter: string;
   coveredCount: number;
   totalStations: number;
@@ -23,6 +38,13 @@ const CAT_SEVERITY: Record<string, number> = {
   LIFR: 3,
 };
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatUtcShortDate(ms: number): string {
+  const d = new Date(ms);
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+}
+
 export function evaluateDepartureWindow(
   stations: StationWeatherPayload[],
   flightRules: 'VFR' | 'IFR',
@@ -30,11 +52,19 @@ export function evaluateDepartureWindow(
   startEpochMs = Date.now(),
   slotCount = 12,
   stepHours = 2,
+  stationModelForecasts?: Record<string, StationModelForecastInput>,
+  anchorEtdMs?: number | null,
 ): DepartureWindowSlot[] {
   if (!stations.length) return [];
 
-  // Snap start to the next top of the hour.
-  const baseMs = Math.ceil(startEpochMs / 3_600_000) * 3_600_000;
+  // Anchor around the user's selected ETD when planning > 2h ahead so the strip
+  // and Sweet Spot matrix always show the day/hours of the planned flight.
+  const effectiveStartMs =
+    anchorEtdMs != null && Number.isFinite(anchorEtdMs) && anchorEtdMs > startEpochMs + 2 * 3_600_000
+      ? Math.max(startEpochMs, anchorEtdMs - stepHours * 3_600_000)
+      : startEpochMs;
+
+  const baseMs = Math.ceil(effectiveStartMs / 3_600_000) * 3_600_000;
   const isIfr = flightRules === 'IFR';
   const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
   const minVis = isIfr ? minimums.ifrVisibilitySm : minimums.vfrVisibilitySm;
@@ -46,40 +76,113 @@ export function evaluateDepartureWindow(
     const iso = new Date(epochMs).toISOString();
     const dt = new Date(epochMs);
     const labelZ = `${String(dt.getUTCHours()).padStart(2, '0')}Z`;
+    const dateLabel = formatUtcShortDate(epochMs);
 
     let coveredCount = 0;
+    let tafCount = 0;
+    let proxyTafCount = 0;
+    let modelCount = 0;
     let worstSeverity = 0;
     let worstCat = 'VFR';
+    let hasSevereModelHazard = false;
     const exceedances: string[] = [];
 
     for (const st of stations) {
-      const tafEval = evaluateTafAtEtd(st.taf, iso, st.airport?.runways ?? []);
-      if (!tafEval.covered || !tafEval.flightCategory) continue;
-      coveredCount += 1;
+      const runways = st.airport?.runways ?? [];
 
-      const sev = CAT_SEVERITY[tafEval.flightCategory] ?? 0;
-      if (sev > worstSeverity) {
-        worstSeverity = sev;
-        worstCat = tafEval.flightCategory;
+      // Tier 1: On-field TAF
+      let tafEval = evaluateTafAtEtd(st.taf, iso, runways);
+      let usedProxy = false;
+
+      // Tier 2: Nearby Proxy TAF
+      if (!tafEval.covered && st.nearbyTaf?.taf) {
+        const proxy = evaluateTafAtEtd(st.nearbyTaf.taf, iso, runways);
+        if (proxy.covered) {
+          tafEval = proxy;
+          usedProxy = true;
+        }
       }
 
-      if (tafEval.ceilingFt != null && tafEval.ceilingFt < minCeil) {
-        exceedances.push(`${st.icao} ceil ${tafEval.ceilingFt} ft`);
+      if (tafEval.covered && tafEval.flightCategory) {
+        coveredCount += 1;
+        if (usedProxy) proxyTafCount += 1;
+        else tafCount += 1;
+
+        const sev = CAT_SEVERITY[tafEval.flightCategory] ?? 0;
+        if (sev > worstSeverity) {
+          worstSeverity = sev;
+          worstCat = tafEval.flightCategory;
+        }
+
+        if (tafEval.ceilingFt != null && tafEval.ceilingFt < minCeil) {
+          exceedances.push(`${st.icao} ceil ${tafEval.ceilingFt} ft`);
+        }
+        if (tafEval.visibilitySm != null && tafEval.visibilitySm < minVis) {
+          exceedances.push(`${st.icao} vis ${tafEval.visibilitySm} SM`);
+        }
+        const peakWind = Math.max(tafEval.windKt ?? 0, tafEval.gustKt ?? 0);
+        if (peakWind > minimums.maxWindKt) {
+          exceedances.push(`${st.icao} wind ${peakWind} kt`);
+        }
+        if (tafEval.bestRunway?.available && tafEval.bestRunway.crosswindKt != null) {
+          const peakXw = Math.max(
+            tafEval.bestRunway.crosswindKt,
+            tafEval.bestRunway.gustCrosswindKt ?? 0,
+          );
+          if (peakXw > minimums.maxCrosswindKt) {
+            exceedances.push(`${st.icao} XW ${peakXw} kt`);
+          }
+        }
+        continue;
       }
-      if (tafEval.visibilitySm != null && tafEval.visibilitySm < minVis) {
-        exceedances.push(`${st.icao} vis ${tafEval.visibilitySm} SM`);
-      }
-      const peakWind = Math.max(tafEval.windKt ?? 0, tafEval.gustKt ?? 0);
-      if (peakWind > minimums.maxWindKt) {
-        exceedances.push(`${st.icao} wind ${peakWind} kt`);
-      }
-      if (tafEval.bestRunway?.available && tafEval.bestRunway.crosswindKt != null) {
-        const peakXw = Math.max(
-          tafEval.bestRunway.crosswindKt,
-          tafEval.bestRunway.gustCrosswindKt ?? 0,
-        );
-        if (peakXw > minimums.maxCrosswindKt) {
-          exceedances.push(`${st.icao} XW ${peakXw} kt`);
+
+      // Tier 3: Client-side Windy Model Outlook
+      const modelInput = stationModelForecasts?.[st.icao];
+      if (modelInput) {
+        const model = evaluateWindyModelAtTime({
+          forecastData: modelInput.forecastData,
+          product: modelInput.product,
+          targetEpochMs: epochMs,
+          runways,
+          elevFt: st.airport?.elevFt ?? null,
+        });
+        if (model.available && model.flightCategory) {
+          coveredCount += 1;
+          modelCount += 1;
+
+          const sev = CAT_SEVERITY[model.flightCategory] ?? 0;
+          if (sev > worstSeverity) {
+            worstSeverity = sev;
+            worstCat = model.flightCategory;
+          }
+
+          if (model.freezingPrecip) {
+            hasSevereModelHazard = true;
+            exceedances.push(`${st.icao} freezing precip (${model.modelLabel})`);
+          }
+          if (model.convectiveRisk) {
+            hasSevereModelHazard = true;
+            exceedances.push(`${st.icao} convective risk (${model.modelLabel})`);
+          }
+          if (model.ceilingFt != null && model.ceilingFt < minCeil) {
+            exceedances.push(`${st.icao} est ceil ${model.ceilingFt} ft`);
+          }
+          const peakWind = Math.max(model.windKt ?? 0, model.gustKt ?? 0);
+          if (peakWind > minimums.maxWindKt) {
+            exceedances.push(`${st.icao} wind ${peakWind} kt`);
+          }
+          if (model.bestRunway?.available && model.bestRunway.crosswindKt != null) {
+            const peakXw = Math.max(
+              model.bestRunway.crosswindKt,
+              model.bestRunway.gustCrosswindKt ?? 0,
+            );
+            if (peakXw > minimums.maxCrosswindKt) {
+              exceedances.push(`${st.icao} XW ${peakXw} kt`);
+            }
+          }
+          if (model.fogRisk) {
+            exceedances.push(`${st.icao} fog/low spread`);
+          }
         }
       }
     }
@@ -89,39 +192,56 @@ export function evaluateDepartureWindow(
         epochMs,
         iso,
         labelZ,
+        dateLabel,
         band: 'Unavailable',
-        limiter: 'No TAF coverage for this hour',
+        sourceKind: 'UNAVAILABLE',
+        limiter: 'No TAF or model coverage for this hour',
         coveredCount,
         totalStations: stations.length,
       });
       continue;
     }
 
-    let band: PreviewBandLabel = 'Low Risk';
-    let limiter = `${worstCat} in TAF`;
+    const sourceKind: WindowSlotSourceKind =
+      modelCount > 0 && tafCount === 0 && proxyTafCount === 0
+        ? 'MODEL'
+        : proxyTafCount > 0 && tafCount === 0
+          ? 'PROXY_TAF'
+          : 'TAF';
 
-    if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
+    const srcSuffix =
+      sourceKind === 'MODEL' ? ' (Model)' : sourceKind === 'PROXY_TAF' ? ' (Nearby TAF)' : ' (TAF)';
+
+    let band: PreviewBandLabel = 'Low Risk';
+    let limiter = `${worstCat}${srcSuffix}`;
+
+    if (hasSevereModelHazard) {
       band = 'High Risk';
-      limiter = `${worstCat} forecast for VFR flight`;
+      limiter = exceedances[0] ?? `Hazard${srcSuffix}`;
+    } else if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
+      band = 'High Risk';
+      limiter = `${worstCat} for VFR${srcSuffix}`;
     } else if (isIfr && worstCat === 'LIFR') {
       band = 'High Risk';
-      limiter = 'LIFR forecast along route';
+      limiter = `LIFR along route${srcSuffix}`;
     } else if (exceedances.length > 0) {
       band = exceedances.length >= 2 ? 'High Risk' : 'Moderate Risk';
       limiter = exceedances[0];
     } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
       band = 'Moderate Risk';
-      limiter = `${worstCat} forecast`;
+      limiter = `${worstCat}${srcSuffix}`;
     } else if (coveredCount < stations.length) {
       band = 'Moderate Risk';
-      limiter = `Partial TAF coverage (${coveredCount}/${stations.length})`;
+      limiter = `Partial coverage (${coveredCount}/${stations.length})`;
     }
 
     slots.push({
       epochMs,
       iso,
       labelZ,
+      dateLabel,
       band,
+      sourceKind,
       limiter,
       coveredCount,
       totalStations: stations.length,

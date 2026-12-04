@@ -42,6 +42,7 @@
     saveLocalMinimums,
     type LocalPersonalMinimums,
     type RoutePreviewAssessment,
+    type StationModelForecastInput,
   } from './lib/personalMinimums';
   import {
     loadRecentRoutes,
@@ -157,6 +158,7 @@
   let copyFeedback: string | null = null;
 
   let weatherData: RouteWeatherResponse | null = null;
+  let stationModelForecasts: Record<string, StationModelForecastInput> = {};
   let hazardsData: CorridorHazardsResponse | null = null;
   let rawAlternateCandidates: CorridorAlternateCandidate[] = [];
   let vfrAlternates: QualifiedVfrAlternate[] = [];
@@ -487,7 +489,7 @@
   }
 
   async function refreshClientSideProfileAndWinds(coords: RouteCoordPoint[]): Promise<void> {
-    if (coords.length < 2) {
+    if (!coords.length) {
       altitudeOptions = [];
       sweetSpot = null;
       verticalProfile = null;
@@ -497,6 +499,59 @@
     const etdIso = currentEtdIso();
     const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
     const product = windyProduct || 'ecmwf';
+
+    // Always fetch Windy's client-side point forecast for each route airport (powers Model Outlook & ETD-anchored Sweet Spot).
+    try {
+      const stationEntries = await Promise.all(
+        coords.map(async (c) => {
+          const fcst = await getPointForecastData(
+            product,
+            { lat: c.lat, lon: c.lon },
+            config.name,
+          ).catch(() => null);
+          return fcst ? ([c.icao, { product, forecastData: fcst }] as const) : null;
+        }),
+      );
+      const nextModelMap: Record<string, StationModelForecastInput> = {};
+      for (const entry of stationEntries) {
+        if (entry) nextModelMap[entry[0]] = entry[1];
+      }
+      stationModelForecasts = nextModelMap;
+
+      if (weatherData) {
+        const { totalNm } = summarizeRouteLegs(coords);
+        assessment = evaluateRoutePreview(
+          weatherData.stations,
+          totalNm,
+          flightRules,
+          minimums,
+          etdIso,
+          cruiseAltFt,
+          stationModelForecasts,
+        );
+        windowSlots = evaluateDepartureWindow(
+          weatherData.stations,
+          flightRules,
+          minimums,
+          Date.now(),
+          12,
+          2,
+          stationModelForecasts,
+          targetMs,
+        );
+        renderMapOverlay(false);
+      }
+    } catch {
+      /* ignore station model fetch failure */
+    }
+
+    if (coords.length < 2) {
+      altitudeOptions = [];
+      sweetSpot = null;
+      verticalProfile = null;
+      return;
+    }
+
     const { points, totalDistNm: sampledTotalNm, stationTicks } = sampleRoutePoints(coords, 6);
     if (!points.length) return;
 
@@ -614,16 +669,36 @@
     }
     const coords = currentRouteCoords();
     const { totalNm } = summarizeRouteLegs(coords);
+    const etdIso = currentEtdIso();
+    const etdMs = etdIso ? Date.parse(etdIso) : Date.now();
     totalDistNm = totalNm;
     assessment = evaluateRoutePreview(
       weatherData.stations,
       totalNm,
       flightRules,
       minimums,
-      currentEtdIso(),
+      etdIso,
       cruiseAltFt,
+      stationModelForecasts,
     );
-    windowSlots = evaluateDepartureWindow(weatherData.stations, flightRules, minimums);
+    windowSlots = evaluateDepartureWindow(
+      weatherData.stations,
+      flightRules,
+      minimums,
+      Date.now(),
+      12,
+      2,
+      stationModelForecasts,
+      etdMs,
+    );
+    if (altitudeOptions.length) {
+      sweetSpot = buildSweetSpotMatrix({
+        windowSlots,
+        altitudeOptions,
+        freezingLevelFt: lastMinFreezingFt,
+        turboBand: turboAltitudeBand,
+      });
+    }
     vfrAlternates = selectVfrBailoutAlternates({
       candidates: rawAlternateCandidates,
       routeCoords: coords,
@@ -899,7 +974,12 @@
     if (typeof v === 'string') windyOverlay = v;
   };
   const onProductChange = (v: unknown) => {
-    if (typeof v === 'string') windyProduct = v;
+    if (typeof v === 'string' && v !== windyProduct) {
+      windyProduct = v;
+      if (weatherData) {
+        void refreshClientSideProfileAndWinds(currentRouteCoords());
+      }
+    }
   };
 
   // SVG Cross-Section coordinate helpers (viewBox 0 0 280 135)
@@ -1163,14 +1243,23 @@
   {#if assessment}
     <div class="fs-card fs-band-card" data-band={assessment.band}>
       <div class="fs-band-header">
-        <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+        <div class="fs-band-pills">
+          <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+          <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
+        </div>
         {#if totalDistNm > 0}
           <span class="fs-mono fs-muted">{totalDistNm} NM</span>
         {/if}
       </div>
       <p class="fs-limiter">{assessment.headlineLimiter}</p>
       <p class="fs-disclaimer">
-        Weather-only preview from official METAR/TAF{weatherData?.fetchedAt ? ` (${weatherData.fetchedAt.slice(11, 16)}Z)` : ''}.
+        {#if assessment.outlookSource === 'MODEL'}
+          Client-side {assessment.outlookSourceLabel} — not an official aviation forecast.
+        {:else if assessment.outlookSource === 'MIXED'}
+          Combined official METAR/TAF + client-side Windy model outlook{weatherData?.fetchedAt ? ` (${weatherData.fetchedAt.slice(11, 16)}Z)` : ''}.
+        {:else}
+          Weather-only preview from official METAR/TAF{weatherData?.fetchedAt ? ` (${weatherData.fetchedAt.slice(11, 16)}Z)` : ''}.
+        {/if}
         Full FlightScore briefing adds NOTAMs, TFRs, FRAT, W&amp;B, and fuel.
       </p>
     </div>
@@ -1361,7 +1450,7 @@
     <div class="fs-card">
       <div class="fs-section-head">
         <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sweetSpot')}>
-          {openSections.sweetSpot ? '▾' : '▸'} Sweet Spot (Time × Alt)
+          {openSections.sweetSpot ? '▾' : '▸'} Sweet Spot ({sweetSpot.slots[0]?.dateLabel ?? 'Time × Alt'})
         </button>
         <button
           type="button"
@@ -1377,7 +1466,12 @@
           <div class="fs-matrix-row fs-matrix-head">
             <span>Alt</span>
             {#each sweetSpot.slots as sl}
-              <span class="fs-mono">{sl.labelZ}</span>
+              <span class="fs-mono fs-matrix-colhead">
+                <span>{sl.labelZ}</span>
+                <span class="fs-matrix-src">
+                  {sl.sourceKind === 'MODEL' ? 'MDL' : sl.sourceKind === 'PROXY_TAF' ? '~TAF' : sl.sourceKind === 'TAF' ? 'TAF' : '—'}
+                </span>
+              </span>
             {/each}
           </div>
           {#each sweetSpot.altitudes as altFt, r}
@@ -1388,7 +1482,7 @@
                   type="button"
                   class="fs-matrix-cell"
                   data-band={cell.band}
-                  title={`${cell.labelZ} @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
+                  title={`${cell.dateLabel} ${cell.labelZ} (${cell.sourceKind}) @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
                   on:click={() => handleSelectSweetSpotCell(cell)}
                 >
                   {cell.isSweetSpot ? '★' : cell.icingCaution ? '❄' : '•'}
@@ -1397,6 +1491,7 @@
             </div>
           {/each}
         </div>
+        <p class="fs-note">TAF = on-field · ~TAF = nearby proxy · MDL = Windy model outlook</p>
       {/if}
     </div>
   {:else if windowSlots.length}
@@ -1547,9 +1642,14 @@
       {#each assessment.stations as st}
         <article class="fs-card fs-station">
           <div class="fs-station-top">
-            <button type="button" class="fs-station-link fs-mono" on:click={() => handlePanToStation(st.icao)}>
-              {st.icao}
-            </button>
+            <div class="fs-band-pills">
+              <button type="button" class="fs-station-link fs-mono" on:click={() => handlePanToStation(st.icao)}>
+                {st.icao}
+              </button>
+              <span class="fs-src-pill" data-src={st.sourceTier === 'MODEL' ? 'MODEL' : 'OFFICIAL'}>
+                {st.sourceBadge}
+              </span>
+            </div>
             <span class="fs-cat" style={`background:${CAT_COLOR[st.flightCategory] ?? '#94a3b8'}`}>
               {st.flightCategory}
             </span>
@@ -1558,8 +1658,8 @@
             <p class="fs-note">{st.unavailableNotice}</p>
           {:else}
             <p class="fs-mono fs-metrics">
-              Ceil: {st.ceilingFt != null ? `${st.ceilingFt} ft` : 'CLR/Unk'} ·
-              Vis: {st.visibilitySm != null ? `${st.visibilitySm} SM` : 'Unk'} ·
+              {st.sourceTier === 'MODEL' ? 'Est. Ceil' : 'Ceil'}: {st.ceilingFt != null ? `${st.ceilingFt} ft` : 'CLR/Unk'} ·
+              Vis: {st.visibilitySm != null ? `${st.visibilitySm} SM` : st.sourceTier === 'MODEL' ? 'Model N/A' : 'Unk'} ·
               Wind: {st.windKt != null ? `${st.windKt}${st.gustKt ? `G${st.gustKt}` : ''} kt` : 'Unk'}
             </p>
             {#if st.bestRunway.available}
@@ -1572,30 +1672,52 @@
             {:else if st.bestRunway.reason}
               <p class="fs-note">Runway wind: {st.bestRunway.reason}</p>
             {/if}
-            {#if st.densityAltitude.available}
-              <p class="fs-mono fs-note" class:fs-warn={st.densityAltitude.highDensityAltitude || st.densityAltitude.icingCaution}>
-                DA: {st.densityAltitude.densityAltFt?.toLocaleString()} ft
-                {#if st.densityAltitude.freezingLevelFt != null}
-                  · Frz ~{st.densityAltitude.freezingLevelFt.toLocaleString()} ft
+            {#if st.sourceTier === 'MODEL' && st.modelOutlook?.available}
+              <p class="fs-mono fs-note" class:fs-warn={st.modelOutlook.fogRisk || st.modelOutlook.freezingPrecip || st.modelOutlook.convectiveRisk}>
+                {#if st.modelOutlook.densityAltFt != null}
+                  Fcst DA: {st.modelOutlook.densityAltFt.toLocaleString()} ft ·
                 {/if}
-                {#if st.densityAltitude.cruiseOatC != null}
-                  · Cruise OAT ~{st.densityAltitude.cruiseOatC}°C
+                {#if st.modelOutlook.tempC != null && st.modelOutlook.dewpointC != null}
+                  T/Td: {st.modelOutlook.tempC}°/{st.modelOutlook.dewpointC}°C
                 {/if}
+                {#if st.modelOutlook.freezingPrecip} · FZRA/Ice risk{/if}
+                {#if st.modelOutlook.convectiveRisk} · Convective risk{/if}
+                {#if st.modelOutlook.fogRisk} · Fog/low-vis risk{/if}
               </p>
-            {/if}
-            {#if st.rawMetar}
-              <code class="fs-raw">{st.rawMetar}</code>
+              <p class="fs-note">
+                Windy {st.modelOutlook.modelLabel} @ {st.modelOutlook.validIso ? st.modelOutlook.validIso.slice(11, 16) : 'ETD'}Z (model outlook — not official METAR/TAF)
+              </p>
+            {:else}
+              {#if st.densityAltitude.available}
+                <p class="fs-mono fs-note" class:fs-warn={st.densityAltitude.highDensityAltitude || st.densityAltitude.icingCaution}>
+                  DA: {st.densityAltitude.densityAltFt?.toLocaleString()} ft
+                  {#if st.densityAltitude.freezingLevelFt != null}
+                    · Frz ~{st.densityAltitude.freezingLevelFt.toLocaleString()} ft
+                  {/if}
+                  {#if st.densityAltitude.cruiseOatC != null}
+                    · Cruise OAT ~{st.densityAltitude.cruiseOatC}°C
+                  {/if}
+                </p>
+              {/if}
+              {#if st.rawMetar}
+                <code class="fs-raw">{st.rawMetar}</code>
+              {/if}
             {/if}
           {/if}
           {#if st.tafAtEtd.covered}
             <p class="fs-mono fs-note">
-              TAF @ ETD ({st.tafAtEtd.flightCategory}):
+              {st.tafProxySource ? `TAF via ${st.tafProxySource.icao} (${st.tafProxySource.distanceNm} NM)` : 'TAF'} @ ETD ({st.tafAtEtd.flightCategory}):
               Ceil {st.tafAtEtd.ceilingFt != null ? `${st.tafAtEtd.ceilingFt} ft` : 'CLR/Unk'} ·
               Vis {st.tafAtEtd.visibilitySm != null ? `${st.tafAtEtd.visibilitySm} SM` : 'Unk'} ·
               Wind {st.tafAtEtd.windKt != null ? `${st.tafAtEtd.windKt}${st.tafAtEtd.gustKt ? `G${st.tafAtEtd.gustKt}` : ''} kt` : 'Unk'}
             </p>
-          {:else if st.tafAtEtd.reason}
+          {:else if st.sourceTier !== 'MODEL' && st.tafAtEtd.reason}
             <p class="fs-note">TAF @ ETD: {st.tafAtEtd.reason}</p>
+          {/if}
+          {#if st.sourceTier !== 'MODEL' && st.modelOutlook?.available}
+            <p class="fs-mono fs-note">
+              Windy {st.modelOutlook.modelLabel} @ ETD: {st.modelOutlook.summary}
+            </p>
           {/if}
         </article>
       {/each}
@@ -1866,6 +1988,39 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 6px;
+  }
+  .fs-band-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .fs-src-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    color: #cbd5e1;
+    background: rgba(15, 23, 42, 0.7);
+  }
+  .fs-src-pill[data-src='MODEL'],
+  .fs-src-pill[data-src='MIXED'] {
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #bae6fd;
+    background: rgba(12, 74, 110, 0.45);
+  }
+  .fs-matrix-colhead {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    line-height: 1.1;
+  }
+  .fs-matrix-src {
+    font-size: 8px;
+    color: #64748b;
+    letter-spacing: 0.02em;
   }
   .fs-band-pill {
     font-size: 12px;

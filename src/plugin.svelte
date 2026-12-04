@@ -23,6 +23,18 @@
     trueToMagneticCourseDeg,
   } from './lib/faaAltitudes';
   import {
+    applyRemoteMinimumsToLocal,
+    disconnectFlightScore,
+    exchangePairCode,
+    fetchSavedFlights,
+    getSavedToken,
+    openFlightScoreConnectPopup,
+    splitSavedFlightWaypoints,
+    WindyAuthRevokedError,
+    type RemotePersonalMinimums,
+    type SavedFlightItem,
+  } from './lib/flightscoreLink';
+  import {
     buildFlightScoreDeepLink,
     fetchCorridorAlternates,
     fetchCorridorHazards,
@@ -200,6 +212,20 @@
   let showMinimums = false;
   let minimums: LocalPersonalMinimums = loadLocalMinimums();
 
+  // FlightScore account linking & saved flights sync
+  let fsLinked = Boolean(getSavedToken());
+  let fsShowCodeInput = false;
+  let fsPairCodeInput = '';
+  let fsLinking = false;
+  let fsFlightsLoading = false;
+  let fsFlightsError: string | null = null;
+  let fsSavedFlights: SavedFlightItem[] = [];
+  let fsSelectedFlightId = '';
+  let fsRemoteMinimums: RemotePersonalMinimums | null = null;
+  let fsMinimumsSyncedMsg: string | null = null;
+  let cleanupPopupListener: (() => void) | null = null;
+  let customWaypoints: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [];
+
   // Shared-brief import
   let showSharedImport = false;
   let sharedLinkInput = '';
@@ -247,9 +273,23 @@
 
   function currentRouteCoords(): RouteCoordPoint[] {
     if (!weatherData) return [];
-    return weatherData.stations
+    const aptCoords = weatherData.stations
       .filter((s) => s.airport != null)
       .map((s) => ({ icao: s.icao, lat: s.airport!.lat, lon: s.airport!.lon }));
+    if (!customWaypoints.length || aptCoords.length < 2) return aptCoords;
+    // Merge custom lat/lon waypoints (from synced FlightScore trips) between dep and arr
+    const merged: RouteCoordPoint[] = [aptCoords[0]];
+    const intermediate = aptCoords.slice(1, -1);
+    for (let i = 0; i <= intermediate.length; i++) {
+      for (const cw of customWaypoints) {
+        if (cw.afterIcaoIndex === i) {
+          merged.push({ icao: cw.icao, lat: cw.lat, lon: cw.lon });
+        }
+      }
+      if (i < intermediate.length) merged.push(intermediate[i]);
+    }
+    merged.push(aptCoords[aptCoords.length - 1]);
+    return merged;
   }
 
   function clearSimMarker(): void {
@@ -941,7 +981,131 @@
     if (weatherData) void refreshWeather();
   }
 
+  async function loadSavedFlightsList(): Promise<void> {
+    if (!getSavedToken()) {
+      fsLinked = false;
+      fsSavedFlights = [];
+      fsRemoteMinimums = null;
+      return;
+    }
+    fsFlightsLoading = true;
+    fsFlightsError = null;
+    try {
+      const res = await fetchSavedFlights();
+      fsLinked = true;
+      fsSavedFlights = res.flights;
+      fsRemoteMinimums = res.personalMinimums ?? null;
+    } catch (err) {
+      if (err instanceof WindyAuthRevokedError) {
+        fsLinked = false;
+        fsSavedFlights = [];
+        fsRemoteMinimums = null;
+        fsSelectedFlightId = '';
+        fsFlightsError = err.message;
+      } else {
+        fsFlightsError = err instanceof Error ? err.message : 'Unable to load saved flights.';
+      }
+    } finally {
+      fsFlightsLoading = false;
+    }
+  }
+
+  function handleConnectPopup(): void {
+    fsFlightsError = null;
+    if (cleanupPopupListener) cleanupPopupListener();
+    cleanupPopupListener = openFlightScoreConnectPopup(() => {
+      fsLinked = true;
+      fsShowCodeInput = false;
+      fsPairCodeInput = '';
+      void loadSavedFlightsList();
+    });
+  }
+
+  async function handleExchangePairCode(): Promise<void> {
+    if (!fsPairCodeInput.trim()) {
+      fsFlightsError = 'Enter your FS-XXXX-XXXX link code.';
+      return;
+    }
+    fsLinking = true;
+    fsFlightsError = null;
+    try {
+      await exchangePairCode(fsPairCodeInput);
+      fsLinked = true;
+      fsShowCodeInput = false;
+      fsPairCodeInput = '';
+      await loadSavedFlightsList();
+    } catch (err) {
+      fsFlightsError = err instanceof Error ? err.message : 'Could not exchange link code.';
+    } finally {
+      fsLinking = false;
+    }
+  }
+
+  async function handleDisconnectFlightScore(): Promise<void> {
+    await disconnectFlightScore();
+    fsLinked = false;
+    fsSavedFlights = [];
+    fsSelectedFlightId = '';
+    fsRemoteMinimums = null;
+    fsMinimumsSyncedMsg = null;
+    fsFlightsError = null;
+  }
+
+  function handleSyncRemoteMinimums(): void {
+    if (!fsRemoteMinimums) return;
+    minimums = applyRemoteMinimumsToLocal(fsRemoteMinimums, minimums);
+    saveLocalMinimums(minimums);
+    fsMinimumsSyncedMsg = 'Minimums synced from FlightScore.';
+    recomputeAssessment(false);
+  }
+
+  async function handleSelectSavedFlight(flightId: string): Promise<void> {
+    fsSelectedFlightId = flightId;
+    const f = fsSavedFlights.find((item) => item.id === flightId);
+    if (!f) return;
+
+    depInput = f.dep;
+    destInput = f.arr;
+    const { icaoStops, customCoords } = splitSavedFlightWaypoints(f.wps ?? []);
+    stopsInput = icaoStops.join(', ');
+    customWaypoints = customCoords;
+    flightRules = f.flightRules === 'IFR' ? 'IFR' : 'VFR';
+    if (f.cruiseAltFt != null && Number.isFinite(f.cruiseAltFt) && f.cruiseAltFt >= 500) {
+      cruiseAltFt = Math.round(f.cruiseAltFt);
+    }
+    if (f.tasKt != null && Number.isFinite(f.tasKt) && f.tasKt >= 55) {
+      tasKt = Math.round(f.tasKt);
+    }
+    if (f.gph != null && Number.isFinite(f.gph) && f.gph >= 3) {
+      gph = f.gph;
+    }
+    if (f.departureUtc && Number.isFinite(Date.parse(f.departureUtc))) {
+      setEtdFromEpochMs(Date.parse(f.departureUtc));
+    } else if (f.date) {
+      const timeStr = f.time && /^\d{2}:\d{2}/.test(f.time) ? f.time.slice(0, 5) : '14:00';
+      const parsed = Date.parse(`${f.date}T${timeStr}:00Z`);
+      if (Number.isFinite(parsed)) setEtdFromEpochMs(parsed);
+    }
+
+    await refreshWeather();
+
+    // If flight only specified eteHours (no tasKt), derive approximate TAS from route distance
+    if (f.tasKt == null && f.eteHours != null && f.eteHours > 0.1 && totalDistNm > 10) {
+      tasKt = Math.min(350, Math.max(55, Math.round(totalDistNm / f.eteHours)));
+      recomputeAssessment(false);
+    }
+
+    // Explicit user click on a saved flight -> sync Windy map altitude + timeline (Windy TOS compliant)
+    const lvl = altitudeFtToWindyLevel(cruiseAltFt);
+    store.set('level', lvl.code);
+    const etdIso = currentEtdIso();
+    if (etdIso && Number.isFinite(Date.parse(etdIso))) {
+      store.set('timestamp', Date.parse(etdIso));
+    }
+  }
+
   function handleLoadRecent(r: SavedWindyRoute): void {
+    customWaypoints = [];
     depInput = r.dep;
     destInput = r.dest;
     stopsInput = r.stops;
@@ -1227,10 +1391,14 @@
     if (urlPrefill?.dep && urlPrefill?.dest) {
       void refreshWeather();
     }
+    if (fsLinked) {
+      void loadSavedFlightsList();
+    }
   });
 
   onDestroy(() => {
     stopSimulation();
+    if (cleanupPopupListener) cleanupPopupListener();
     store.off('level', onLevelChange);
     store.off('timestamp', onTimestampChange);
     store.off('overlay', onOverlayChange);
@@ -1243,7 +1411,10 @@
 <section class="plugin__content fs-pane">
   <header class="fs-header">
     <div>
-      <h2 class="fs-title">FlightScore Preflight</h2>
+      <div class="fs-band-pills">
+        <h2 class="fs-title">FlightScore Preflight</h2>
+        <span class="fs-mono fs-version-pill">v{config.version}</span>
+      </div>
       <p class="fs-subtitle">Vertical profile, METAR/TAF, PIREPs &amp; minimums</p>
     </div>
     <button
@@ -1255,6 +1426,95 @@
       Import Brief
     </button>
   </header>
+
+  <div class="fs-card fs-account-card">
+    {#if !fsLinked}
+      <div class="fs-section-head">
+        <button type="button" class="fs-btn" on:click={handleConnectPopup}>
+          Connect FlightScore
+        </button>
+        <button
+          type="button"
+          class="fs-link-btn"
+          on:click={() => (fsShowCodeInput = !fsShowCodeInput)}
+        >
+          {fsShowCodeInput ? 'Hide code' : 'Have a link code?'}
+        </button>
+      </div>
+      {#if fsShowCodeInput}
+        <div class="fs-row">
+          <input
+            class="fs-input fs-mono"
+            type="text"
+            placeholder="FS-XXXX-XXXX"
+            maxlength="14"
+            bind:value={fsPairCodeInput}
+          />
+          <button
+            type="button"
+            class="fs-btn"
+            disabled={fsLinking}
+            on:click={handleExchangePairCode}
+          >
+            {fsLinking ? 'Linking…' : 'Link'}
+          </button>
+        </div>
+      {/if}
+      {#if fsFlightsError}
+        <p class="fs-note fs-warn" role="alert">{fsFlightsError}</p>
+      {/if}
+    {:else}
+      <div class="fs-section-head">
+        <span class="fs-label">FlightScore linked</span>
+        <div class="fs-band-pills">
+          <button
+            type="button"
+            class="fs-link-btn"
+            disabled={fsFlightsLoading}
+            on:click={loadSavedFlightsList}
+          >
+            {fsFlightsLoading ? 'Syncing…' : 'Refresh'}
+          </button>
+          <button type="button" class="fs-link-btn" on:click={handleDisconnectFlightScore}>
+            Disconnect
+          </button>
+        </div>
+      </div>
+
+      {#if fsFlightsError}
+        <p class="fs-note fs-warn" role="alert">{fsFlightsError}</p>
+      {:else if fsFlightsLoading && !fsSavedFlights.length}
+        <p class="fs-note">Loading saved flights…</p>
+      {:else if !fsSavedFlights.length}
+        <p class="fs-note">No saved flights found in FlightScore.</p>
+      {:else}
+        <select
+          aria-label="Select a saved FlightScore flight"
+          class="fs-input fs-mono"
+          value={fsSelectedFlightId}
+          on:change={(e) => void handleSelectSavedFlight(e.currentTarget.value)}
+        >
+          <option value="">Select a saved flight ({fsSavedFlights.length})…</option>
+          {#each fsSavedFlights as fl}
+            <option value={fl.id}>
+              {fl.dep} → {fl.arr}{fl.date ? ` · ${fl.date}` : ''}{fl.time ? ` ${fl.time}` : ''}{fl.cruiseAltFt ? ` · ${fl.cruiseAltFt.toLocaleString()}ft` : ''}
+            </option>
+          {/each}
+        </select>
+      {/if}
+
+      {#if fsRemoteMinimums}
+        <div class="fs-section-head">
+          <button type="button" class="fs-chip" on:click={handleSyncRemoteMinimums}>
+            Sync minimums from FlightScore
+          </button>
+          {#if fsMinimumsSyncedMsg}
+            <span class="fs-note">{fsMinimumsSyncedMsg}</span>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </div>
 
   {#if showSharedImport}
     <div class="fs-card fs-import">
@@ -2399,6 +2659,15 @@
   .fs-eta-tag {
     font-size: 10px;
     color: #94a3b8;
+  }
+  .fs-version-pill {
+    font-size: 10px;
+    font-weight: 600;
+    color: #94a3b8;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    font-variant-numeric: tabular-nums;
   }
   .fs-band-pill {
     font-size: 12px;

@@ -26,15 +26,19 @@ export interface SweetSpotMatrix {
   cells: SweetSpotCell[][];
 }
 
-export const MATRIX_ALTITUDES = [5000, 7000, 9000] as const;
+export const MATRIX_ALTITUDES_STANDARD = [5000, 7000, 9000, 11000] as const;
+export const MATRIX_ALTITUDES_TURBO = [11000, 13000, 15000, 17000] as const;
 
 export function buildSweetSpotMatrix(params: {
   windowSlots: DepartureWindowSlot[];
   altitudeOptions: AltitudeOptionRow[];
   freezingLevelFt: number | null;
+  turboBand?: boolean;
 }): SweetSpotMatrix {
   const slots = params.windowSlots.slice(0, 6);
-  const altitudes = [...MATRIX_ALTITUDES];
+  const altitudes = params.turboBand
+    ? [...MATRIX_ALTITUDES_TURBO]
+    : [...MATRIX_ALTITUDES_STANDARD];
   const altByFt = new Map<number, AltitudeOptionRow>();
   for (const row of params.altitudeOptions) {
     altByFt.set(row.altitudeFt, row);

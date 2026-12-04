@@ -87,6 +87,8 @@
   let pickOnMapMode = false;
   let showHazardsOnMap = true;
   let showAlternatesOnMap = false;
+  let turboAltitudeBand = cruiseAltFt >= 11000;
+  let lastMinFreezingFt: number | null = null;
   let loading = false;
   let errorMsg: string | null = null;
   let copyFeedback: string | null = null;
@@ -470,10 +472,12 @@
             : min,
         null,
       );
+      lastMinFreezingFt = minFrz;
       sweetSpot = buildSweetSpotMatrix({
         windowSlots,
         altitudeOptions,
         freezingLevelFt: minFrz,
+        turboBand: turboAltitudeBand,
       });
 
       const projectedPireps = projectPirepsOntoProfile(coords, hazardsData?.pireps ?? []);
@@ -603,6 +607,18 @@
     store.set('timestamp', cell.epochMs);
     store.set('level', cell.levelCode);
     recomputeAssessment(false);
+  }
+
+  function handleToggleTurboBand(): void {
+    turboAltitudeBand = !turboAltitudeBand;
+    if (windowSlots.length) {
+      sweetSpot = buildSweetSpotMatrix({
+        windowSlots,
+        altitudeOptions,
+        freezingLevelFt: lastMinFreezingFt,
+        turboBand: turboAltitudeBand,
+      });
+    }
   }
 
   function handleSelectAltitudeRow(row: AltitudeOptionRow): void {
@@ -1023,7 +1039,7 @@
       </div>
       <svg class="fs-svg" viewBox="0 0 280 135" role="img" aria-label="Vertical route cross-section">
         <!-- Altitude grid lines -->
-        {#each [0, 5000, 10000, 15000] as altTick}
+        {#each [0, 5000, 10000, 15000, 20000] as altTick}
           {#if altTick <= verticalProfile.maxAltFt}
             <line
               x1={PAD_L}
@@ -1116,7 +1132,15 @@
   {#if sweetSpot && sweetSpot.slots.length}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Sweet Spot Matrix (Time × Altitude · click cell to sync both)</span>
+        <span class="fs-label">Sweet Spot (Time × Alt)</span>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={turboAltitudeBand}
+          on:click={handleToggleTurboBand}
+        >
+          {turboAltitudeBand ? 'Turbo/O2 (11k–17k)' : 'Standard (5k–11k)'}
+        </button>
       </div>
       <div class="fs-matrix">
         <div class="fs-matrix-row fs-matrix-head">

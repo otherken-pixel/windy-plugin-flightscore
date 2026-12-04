@@ -26,7 +26,9 @@ export interface AltitudeOptionRow {
   isFastest: boolean;
 }
 
-export const CANDIDATE_CRUISE_ALTITUDES = [3000, 5000, 7000, 9000, 11000] as const;
+export const CANDIDATE_CRUISE_ALTITUDES = [
+  3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000,
+] as const;
 
 /** Initial true bearing in degrees (0-360) from point 1 to point 2. */
 export function computeTrueCourseDeg(

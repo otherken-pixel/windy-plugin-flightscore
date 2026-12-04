@@ -91,7 +91,29 @@
   let cruiseAltFt = urlPrefill?.cruiseAltFt ?? initialRoute?.cruiseAltFt ?? 6500;
   let tasKt = initialRoute?.tasKt ?? 115;
   let gph = initialRoute?.gph ?? 13.5;
-  let etdLocalInput = new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 16);
+  const defaultEtd = new Date(Math.ceil((Date.now() + 2 * 3600_000) / 1800_000) * 1800_000);
+  let etdDateUtc = defaultEtd.toISOString().slice(0, 10);
+  let etdTimeUtc = defaultEtd.toISOString().slice(11, 16);
+
+  const etdDateOptions: Array<{ value: string; label: string }> = Array.from({ length: 10 }, (_, i) => {
+    const d = new Date(Date.now() + i * 86_400_000);
+    const isoDate = d.toISOString().slice(0, 10);
+    const label = d.toUTCString().slice(0, 11); // e.g. "Fri, 04 Dec"
+    return { value: isoDate, label: i === 0 ? `Today (${label})` : i === 1 ? `Tomorrow (${label})` : label };
+  });
+
+  const etdTimeOptions: string[] = Array.from({ length: 48 }, (_, i) => {
+    const hh = String(Math.floor(i / 2)).padStart(2, '0');
+    const mm = i % 2 === 0 ? '00' : '30';
+    return `${hh}:${mm}`;
+  });
+
+  function setEtdFromEpochMs(ms: number): void {
+    const snapped = new Date(Math.round(ms / 1800_000) * 1800_000);
+    if (!Number.isFinite(snapped.getTime())) return;
+    etdDateUtc = snapped.toISOString().slice(0, 10);
+    etdTimeUtc = snapped.toISOString().slice(11, 16);
+  }
 
   const SECTIONS_KEY = 'fs_windy_sections_v1';
   type SectionKey = 'sweetSpot' | 'altitude' | 'models' | 'corridor' | 'sync' | 'share';
@@ -194,8 +216,8 @@
   }
 
   function currentEtdIso(): string | null {
-    if (!etdLocalInput) return null;
-    const ms = Date.parse(etdLocalInput.endsWith('Z') ? etdLocalInput : `${etdLocalInput}:00Z`);
+    if (!etdDateUtc || !etdTimeUtc) return null;
+    const ms = Date.parse(`${etdDateUtc}T${etdTimeUtc}:00Z`);
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
 
@@ -708,16 +730,21 @@
   }
 
   function handleSelectWindowSlot(slot: DepartureWindowSlot): void {
-    etdLocalInput = slot.iso.slice(0, 16);
+    setEtdFromEpochMs(slot.epochMs);
     store.set('timestamp', slot.epochMs);
     recomputeAssessment(false);
   }
 
   function handleSelectSweetSpotCell(cell: SweetSpotCell): void {
-    etdLocalInput = cell.iso.slice(0, 16);
+    setEtdFromEpochMs(cell.epochMs);
     cruiseAltFt = cell.altitudeFt;
     store.set('timestamp', cell.epochMs);
     store.set('level', cell.levelCode);
+    recomputeAssessment(false);
+  }
+
+  function handleUseMapTime(): void {
+    setEtdFromEpochMs(windyTimestamp);
     recomputeAssessment(false);
   }
 
@@ -820,7 +847,7 @@
       if (res.route.date) {
         const parsed = Date.parse(res.route.date);
         if (Number.isFinite(parsed)) {
-          etdLocalInput = new Date(parsed).toISOString().slice(0, 16);
+          setEtdFromEpochMs(parsed);
         }
       }
       sharedStatus = `Loaded ${res.route.dep ?? '—'} → ${res.route.arr ?? '—'} from shared brief.`;
@@ -1071,14 +1098,36 @@
     </div>
 
     <div class="fs-field">
-      <label class="fs-label" for="fs-etd">Planned ETD (UTC)</label>
-      <input
-        id="fs-etd"
-        class="fs-input fs-mono"
-        type="datetime-local"
-        bind:value={etdLocalInput}
-        on:change={() => recomputeAssessment(false)}
-      />
+      <div class="fs-section-head">
+        <label class="fs-label" for="fs-etd-date">Planned ETD (UTC)</label>
+        <button type="button" class="fs-link-btn" on:click={handleUseMapTime}>Use map time</button>
+      </div>
+      <div class="fs-grid-2">
+        <select
+          id="fs-etd-date"
+          class="fs-input fs-mono"
+          bind:value={etdDateUtc}
+          on:change={() => recomputeAssessment(false)}
+        >
+          {#if !etdDateOptions.some((o) => o.value === etdDateUtc)}
+            <option value={etdDateUtc}>{etdDateUtc}</option>
+          {/if}
+          {#each etdDateOptions as opt}
+            <option value={opt.value}>{opt.label}</option>
+          {/each}
+        </select>
+        <select
+          id="fs-etd-time"
+          aria-label="Planned ETD time UTC"
+          class="fs-input fs-mono"
+          bind:value={etdTimeUtc}
+          on:change={() => recomputeAssessment(false)}
+        >
+          {#each etdTimeOptions as t}
+            <option value={t}>{t}Z</option>
+          {/each}
+        </select>
+      </div>
     </div>
 
     <div class="fs-row">

@@ -2,7 +2,7 @@ import type { ExternalPluginConfig } from '@windy/interfaces';
 
 const config: ExternalPluginConfig = {
   name: 'windy-plugin-flightscore',
-  version: '0.8.2',
+  version: '0.8.3',
   icon: '✈️',
   title: 'FlightScore Preflight',
   description:

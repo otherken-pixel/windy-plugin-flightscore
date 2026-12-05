@@ -9,6 +9,97 @@
 import type { LocalPersonalMinimums } from './personalMinimums';
 
 export const FLIGHTSCORE_WINDY_TOKEN_KEY = 'flightscore_windy_token_v1';
+export const FLIGHTSCORE_WINDY_PENDING_SESSION_KEY = 'flightscore_windy_pending_session_v1';
+
+interface PendingConnectSession {
+  sessionId: string;
+  pollSecret: string;
+  startedAt: number;
+}
+
+function savePendingSession(session: PendingConnectSession): void {
+  try {
+    localStorage.setItem(FLIGHTSCORE_WINDY_PENDING_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function loadPendingSession(): PendingConnectSession | null {
+  try {
+    const raw = localStorage.getItem(FLIGHTSCORE_WINDY_PENDING_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingConnectSession>;
+    if (
+      typeof parsed.sessionId === 'string' &&
+      typeof parsed.pollSecret === 'string' &&
+      typeof parsed.startedAt === 'number' &&
+      Date.now() - parsed.startedAt < 10 * 60_000
+    ) {
+      return {
+        sessionId: parsed.sessionId,
+        pollSecret: parsed.pollSecret,
+        startedAt: parsed.startedAt,
+      };
+    }
+    clearPendingSession();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingSession(): void {
+  try {
+    localStorage.removeItem(FLIGHTSCORE_WINDY_PENDING_SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** One-shot check of a pending connect session (used on iPad resume / manual "Check Now"). */
+export async function pollPendingSessionOnce(
+  session: PendingConnectSession,
+  apiUrl = DEFAULT_WINDY_ACCOUNT_API_URL,
+): Promise<
+  | { status: 'pending' }
+  | { status: 'approved'; token: string; link: WindyAccountLinkMeta | null }
+  | { status: 'expired' }
+> {
+  const apiBase = apiUrl.replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetch(`${apiBase}/poll-session`, {
+      method: 'POST',
+      credentials: 'omit',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: session.sessionId, pollSecret: session.pollSecret }),
+      signal: controller.signal,
+    });
+    if (res.status === 410) {
+      clearPendingSession();
+      return { status: 'expired' };
+    }
+    if (!res.ok) return { status: 'pending' };
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (body.status === 'approved' && typeof body.token === 'string') {
+      const token = body.token.trim();
+      if (FSW_TOKEN_RE.test(token)) {
+        clearPendingSession();
+        saveToken(token);
+        const link =
+          body.link && typeof body.link === 'object' ? (body.link as WindyAccountLinkMeta) : null;
+        return { status: 'approved', token, link };
+      }
+    }
+    return { status: 'pending' };
+  } catch {
+    return { status: 'pending' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
 
@@ -152,25 +243,37 @@ export function openFlightScoreConnectPopup(
 
   let finished = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let activeSession: { sessionId: string; pollSecret: string } | null = null;
-  let pollInFlight = false;
+  let activeSession: PendingConnectSession | null = null;
+  let activeAbort: AbortController | null = null;
   const startedAt = Date.now();
-  const MAX_POLL_MS = 3 * 60_000;
+  const MAX_POLL_MS = 10 * 60_000;
 
-  const cleanup = (): void => {
+  const cleanup = (clearStored = false): void => {
     finished = true;
     window.removeEventListener('message', onMessage);
     window.removeEventListener('focus', onReturnFocus);
+    window.removeEventListener('pageshow', onReturnFocus);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (activeAbort) {
+      try {
+        activeAbort.abort();
+      } catch {
+        /* ignore */
+      }
+      activeAbort = null;
+    }
+    if (clearStored) {
+      clearPendingSession();
+    }
   };
 
   const completeLink = (token: string, link: WindyAccountLinkMeta | null): void => {
     if (finished || !FSW_TOKEN_RE.test(token)) return;
-    cleanup();
+    cleanup(true);
     saveToken(token);
     try {
       popup?.close();
@@ -193,24 +296,39 @@ export function openFlightScoreConnectPopup(
     completeLink(token, link);
   };
 
-  const pollOnce = async (): Promise<void> => {
-    if (finished || !activeSession || pollInFlight) return;
+  const pollOnce = async (forceFresh = false): Promise<void> => {
+    if (finished || !activeSession) return;
     if (Date.now() - startedAt > MAX_POLL_MS) {
-      cleanup();
+      cleanup(true);
       options?.onExpired?.('Connection timed out. Click Connect FlightScore to try again.');
       return;
     }
-    pollInFlight = true;
+    if (activeAbort) {
+      if (!forceFresh) return;
+      try {
+        activeAbort.abort();
+      } catch {
+        /* ignore */
+      }
+      activeAbort = null;
+    }
+    const controller = new AbortController();
+    activeAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 8_000);
     try {
       const res = await fetch(`${apiBase}/poll-session`, {
         method: 'POST',
         credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(activeSession),
+        body: JSON.stringify({
+          sessionId: activeSession.sessionId,
+          pollSecret: activeSession.pollSecret,
+        }),
+        signal: controller.signal,
       });
       if (finished) return;
       if (res.status === 410) {
-        cleanup();
+        cleanup(true);
         options?.onExpired?.('Connect session expired. Click Connect FlightScore to try again.');
         return;
       }
@@ -222,24 +340,28 @@ export function openFlightScoreConnectPopup(
         completeLink(body.token.trim(), link);
       }
     } catch {
-      /* ignore transient network blips while tab is backgrounded */
+      /* ignore transient network blips / aborted background sockets */
     } finally {
-      pollInFlight = false;
+      clearTimeout(timeoutId);
+      if (activeAbort === controller) {
+        activeAbort = null;
+      }
     }
   };
 
   const onReturnFocus = (): void => {
-    void pollOnce();
+    void pollOnce(true);
   };
 
   const onVisibilityChange = (): void => {
     if (document.visibilityState === 'visible') {
-      void pollOnce();
+      void pollOnce(true);
     }
   };
 
   window.addEventListener('message', onMessage);
   window.addEventListener('focus', onReturnFocus);
+  window.addEventListener('pageshow', onReturnFocus);
   document.addEventListener('visibilitychange', onVisibilityChange);
 
   // Mint ephemeral connect session and navigate the opened tab to `/connect?session=<id>`.
@@ -255,7 +377,12 @@ export function openFlightScoreConnectPopup(
       if (res.ok) {
         const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
         if (typeof body.sessionId === 'string' && typeof body.pollSecret === 'string') {
-          activeSession = { sessionId: body.sessionId, pollSecret: body.pollSecret };
+          activeSession = {
+            sessionId: body.sessionId,
+            pollSecret: body.pollSecret,
+            startedAt: Date.now(),
+          };
+          savePendingSession(activeSession);
           const sep = connectUrl.includes('?') ? '&' : '?';
           targetUrl = `${connectUrl}${sep}session=${encodeURIComponent(body.sessionId)}`;
         }
@@ -278,12 +405,12 @@ export function openFlightScoreConnectPopup(
 
     if (activeSession) {
       pollTimer = setInterval(() => {
-        void pollOnce();
+        void pollOnce(false);
       }, 2000);
     }
   })();
 
-  return cleanup;
+  return () => cleanup(false);
 }
 
 /** Exchange a 10-minute single-use pair code (`FS-XXXX-XXXX`) for an opaque `fsw_` token. */

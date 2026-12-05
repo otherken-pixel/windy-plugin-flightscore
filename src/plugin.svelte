@@ -40,12 +40,15 @@
   } from './lib/faaAltitudes';
   import {
     applyRemoteMinimumsToLocal,
+    clearPendingSession,
     disconnectFlightScore,
     exchangePairCode,
     fetchSavedFlights,
     fetchSavedWaypoints,
     getSavedToken,
+    loadPendingSession,
     openFlightScoreConnectPopup,
+    pollPendingSessionOnce,
     splitSavedFlightWaypoints,
     WindyAuthRevokedError,
     type RemotePersonalMinimums,
@@ -1335,8 +1338,37 @@
       cleanupPopupListener();
       cleanupPopupListener = null;
     }
+    clearPendingSession();
     fsWaitingApproval = false;
     fsManualConnectUrl = null;
+  }
+
+  async function handleCheckPendingApproval(): Promise<void> {
+    const pending = loadPendingSession();
+    if (!pending) {
+      fsWaitingApproval = false;
+      fsFlightsError = 'Connect session expired. Click Connect FlightScore to try again.';
+      return;
+    }
+    fsFlightsError = null;
+    const res = await pollPendingSessionOnce(pending);
+    if (res.status === 'approved') {
+      if (cleanupPopupListener) {
+        cleanupPopupListener();
+        cleanupPopupListener = null;
+      }
+      fsWaitingApproval = false;
+      fsManualConnectUrl = null;
+      fsLinked = true;
+      fsShowCodeInput = false;
+      fsPairCodeInput = '';
+      void loadSavedFlightsList();
+    } else if (res.status === 'expired') {
+      handleCancelConnect();
+      fsFlightsError = 'Connect session expired. Click Connect FlightScore to try again.';
+    } else {
+      fsFlightsError = 'Still waiting — tap Approve & Connect to Windy in the FlightScore tab first.';
+    }
   }
 
   function handleConnectPopup(): void {
@@ -1770,6 +1802,20 @@
     }
     if (fsLinked) {
       void loadSavedFlightsList();
+    } else {
+      const pending = loadPendingSession();
+      if (pending) {
+        fsWaitingApproval = true;
+        void pollPendingSessionOnce(pending).then((res) => {
+          if (res.status === 'approved') {
+            fsWaitingApproval = false;
+            fsLinked = true;
+            void loadSavedFlightsList();
+          } else if (res.status === 'expired') {
+            fsWaitingApproval = false;
+          }
+        });
+      }
     }
   });
 
@@ -1812,7 +1858,12 @@
   <div class="fs-card fs-account-card">
     {#if !fsLinked}
       <div class="fs-section-head">
-        <button type="button" class="fs-btn" on:click={handleConnectPopup}>
+        <button
+          type="button"
+          class="fs-btn"
+          disabled={fsWaitingApproval}
+          on:click={handleConnectPopup}
+        >
           {fsWaitingApproval ? 'Waiting for approval…' : 'Connect FlightScore'}
         </button>
         {#if fsWaitingApproval}
@@ -1831,21 +1882,27 @@
       </div>
       {#if fsWaitingApproval}
         <p class="fs-note">
-          Tap <strong>Approve &amp; Connect to Windy</strong> in the FlightScore tab, then switch back here — it connects automatically.
+          Tap <strong>Approve &amp; Connect to Windy</strong> in the FlightScore tab, then switch back here.
         </p>
-        {#if fsManualConnectUrl}
-          <p class="fs-note">
-            Popup blocked?
+        <div class="fs-row fs-wrap">
+          <button
+            type="button"
+            class="fs-chip fs-chip--active"
+            on:click={handleCheckPendingApproval}
+          >
+            I Approved — Finish
+          </button>
+          {#if fsManualConnectUrl}
             <a
-              class="fs-link-btn"
+              class="fs-chip"
               href={fsManualConnectUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open FlightScore Sign-In ↗
+              Open Sign-In Tab ↗
             </a>
-          </p>
-        {/if}
+          {/if}
+        </div>
       {/if}
       {#if fsShowCodeInput}
         <div class="fs-row">

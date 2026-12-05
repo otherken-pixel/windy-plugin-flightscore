@@ -249,6 +249,8 @@
   let fsShowCodeInput = false;
   let fsPairCodeInput = '';
   let fsLinking = false;
+  let fsWaitingApproval = false;
+  let fsManualConnectUrl: string | null = null;
   let fsFlightsLoading = false;
   let fsFlightsError: string | null = null;
   let fsSavedFlights: SavedFlightItem[] = [];
@@ -1229,15 +1231,41 @@
     }
   }
 
+  function handleCancelConnect(): void {
+    if (cleanupPopupListener) {
+      cleanupPopupListener();
+      cleanupPopupListener = null;
+    }
+    fsWaitingApproval = false;
+    fsManualConnectUrl = null;
+  }
+
   function handleConnectPopup(): void {
     fsFlightsError = null;
+    fsManualConnectUrl = null;
+    fsWaitingApproval = true;
     if (cleanupPopupListener) cleanupPopupListener();
-    cleanupPopupListener = openFlightScoreConnectPopup(() => {
-      fsLinked = true;
-      fsShowCodeInput = false;
-      fsPairCodeInput = '';
-      void loadSavedFlightsList();
-    });
+    cleanupPopupListener = openFlightScoreConnectPopup(
+      () => {
+        fsWaitingApproval = false;
+        fsManualConnectUrl = null;
+        fsLinked = true;
+        fsShowCodeInput = false;
+        fsPairCodeInput = '';
+        void loadSavedFlightsList();
+      },
+      undefined,
+      {
+        onManualUrl: (url) => {
+          fsManualConnectUrl = url;
+        },
+        onExpired: (reason) => {
+          fsWaitingApproval = false;
+          fsManualConnectUrl = null;
+          fsFlightsError = reason;
+        },
+      },
+    );
   }
 
   async function handleExchangePairCode(): Promise<void> {
@@ -1675,16 +1703,40 @@
     {#if !fsLinked}
       <div class="fs-section-head">
         <button type="button" class="fs-btn" on:click={handleConnectPopup}>
-          Connect FlightScore
+          {fsWaitingApproval ? 'Waiting for approval…' : 'Connect FlightScore'}
         </button>
-        <button
-          type="button"
-          class="fs-link-btn"
-          on:click={() => (fsShowCodeInput = !fsShowCodeInput)}
-        >
-          {fsShowCodeInput ? 'Hide code' : 'Have a link code?'}
-        </button>
+        {#if fsWaitingApproval}
+          <button type="button" class="fs-link-btn" on:click={handleCancelConnect}>
+            Cancel
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="fs-link-btn"
+            on:click={() => (fsShowCodeInput = !fsShowCodeInput)}
+          >
+            {fsShowCodeInput ? 'Hide code' : 'Have a link code?'}
+          </button>
+        {/if}
       </div>
+      {#if fsWaitingApproval}
+        <p class="fs-note">
+          Tap <strong>Approve &amp; Connect to Windy</strong> in the FlightScore tab, then switch back here — it connects automatically.
+        </p>
+        {#if fsManualConnectUrl}
+          <p class="fs-note">
+            Popup blocked?
+            <a
+              class="fs-link-btn"
+              href={fsManualConnectUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open FlightScore Sign-In ↗
+            </a>
+          </p>
+        {/if}
+      {/if}
       {#if fsShowCodeInput}
         <div class="fs-row">
           <input

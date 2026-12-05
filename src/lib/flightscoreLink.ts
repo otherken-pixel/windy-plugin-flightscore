@@ -117,49 +117,173 @@ export function clearSavedToken(): void {
 }
 
 /**
- * Open the FlightScore one-click connect popup and listen for the `postMessage` handshake.
- * Returns a cleanup function to detach the listener.
+ * Open the FlightScore connect flow with BOTH instant `postMessage` (desktop) AND
+ * cross-tab/iPad session polling (`POST /start-session` + `POST /poll-session`).
+ *
+ * Works identically on iPad Safari, iPad Chrome, Windy iPad app, and Desktop browsers
+ * even when `window.opener` is unavailable or severed by COOP/cross-app handoff.
+ * Returns a cleanup/cancel function.
  */
 export function openFlightScoreConnectPopup(
   onLinked: (token: string, link: WindyAccountLinkMeta | null) => void,
   connectUrl = DEFAULT_WINDY_CONNECT_URL,
+  options?: {
+    apiUrl?: string;
+    onManualUrl?: (url: string) => void;
+    onExpired?: (reason: string) => void;
+  },
 ): () => void {
+  const apiBase = (options?.apiUrl ?? DEFAULT_WINDY_ACCOUNT_API_URL).replace(/\/+$/, '');
   const allowedOrigins = new Set<string>([DEFAULT_FLIGHTSCORE_CONNECT_ORIGIN.replace(/\/+$/, '')]);
   try {
     allowedOrigins.add(new URL(connectUrl).origin);
   } catch {
     /* ignore */
   }
-  const popup = window.open(
-    connectUrl,
-    'flightscore_windy_connect',
-    'width=480,height=680,noopener=no',
-  );
+
+  // Open synchronously inside the click handler so Safari/iPadOS does not block the tab.
+  // Never pass `noopener=no` — browsers parse any `noopener` token as true and sever `window.opener`.
+  let popup: Window | null = null;
+  try {
+    popup = window.open('', 'flightscore_windy_connect', 'width=480,height=680');
+  } catch {
+    popup = null;
+  }
+
+  let finished = false;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let activeSession: { sessionId: string; pollSecret: string } | null = null;
+  let pollInFlight = false;
+  const startedAt = Date.now();
+  const MAX_POLL_MS = 3 * 60_000;
+
+  const cleanup = (): void => {
+    finished = true;
+    window.removeEventListener('message', onMessage);
+    window.removeEventListener('focus', onReturnFocus);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const completeLink = (token: string, link: WindyAccountLinkMeta | null): void => {
+    if (finished || !FSW_TOKEN_RE.test(token)) return;
+    cleanup();
+    saveToken(token);
+    try {
+      popup?.close();
+    } catch {
+      /* ignore */
+    }
+    onLinked(token, link);
+  };
 
   const onMessage = (event: MessageEvent): void => {
+    if (finished) return;
     if (!allowedOrigins.has(event.origin)) return;
     if (popup && event.source && event.source !== popup) return;
     const data = event.data as Record<string, unknown> | null;
     if (!data || data.type !== 'flightscore:windy-linked') return;
     const token = typeof data.token === 'string' ? data.token.trim() : '';
     if (!FSW_TOKEN_RE.test(token)) return;
-
-    saveToken(token);
-    window.removeEventListener('message', onMessage);
-    try {
-      popup?.close();
-    } catch {
-      /* ignore */
-    }
     const link =
       data.link && typeof data.link === 'object' ? (data.link as WindyAccountLinkMeta) : null;
-    onLinked(token, link);
+    completeLink(token, link);
+  };
+
+  const pollOnce = async (): Promise<void> => {
+    if (finished || !activeSession || pollInFlight) return;
+    if (Date.now() - startedAt > MAX_POLL_MS) {
+      cleanup();
+      options?.onExpired?.('Connection timed out. Click Connect FlightScore to try again.');
+      return;
+    }
+    pollInFlight = true;
+    try {
+      const res = await fetch(`${apiBase}/poll-session`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(activeSession),
+      });
+      if (finished) return;
+      if (res.status === 410) {
+        cleanup();
+        options?.onExpired?.('Connect session expired. Click Connect FlightScore to try again.');
+        return;
+      }
+      if (!res.ok) return;
+      const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (body.status === 'approved' && typeof body.token === 'string') {
+        const link =
+          body.link && typeof body.link === 'object' ? (body.link as WindyAccountLinkMeta) : null;
+        completeLink(body.token.trim(), link);
+      }
+    } catch {
+      /* ignore transient network blips while tab is backgrounded */
+    } finally {
+      pollInFlight = false;
+    }
+  };
+
+  const onReturnFocus = (): void => {
+    void pollOnce();
+  };
+
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible') {
+      void pollOnce();
+    }
   };
 
   window.addEventListener('message', onMessage);
-  return () => {
-    window.removeEventListener('message', onMessage);
-  };
+  window.addEventListener('focus', onReturnFocus);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  // Mint ephemeral connect session and navigate the opened tab to `/connect?session=<id>`.
+  void (async () => {
+    let targetUrl = connectUrl;
+    try {
+      const res = await fetch(`${apiBase}/start-session`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (res.ok) {
+        const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        if (typeof body.sessionId === 'string' && typeof body.pollSecret === 'string') {
+          activeSession = { sessionId: body.sessionId, pollSecret: body.pollSecret };
+          const sep = connectUrl.includes('?') ? '&' : '?';
+          targetUrl = `${connectUrl}${sep}session=${encodeURIComponent(body.sessionId)}`;
+        }
+      }
+    } catch {
+      /* fall back to plain connectUrl (postMessage / link code) */
+    }
+
+    if (finished) return;
+
+    if (popup && !popup.closed) {
+      try {
+        popup.location.href = targetUrl;
+      } catch {
+        options?.onManualUrl?.(targetUrl);
+      }
+    } else {
+      options?.onManualUrl?.(targetUrl);
+    }
+
+    if (activeSession) {
+      pollTimer = setInterval(() => {
+        void pollOnce();
+      }, 2000);
+    }
+  })();
+
+  return cleanup;
 }
 
 /** Exchange a 10-minute single-use pair code (`FS-XXXX-XXXX`) for an opaque `fsw_` token. */

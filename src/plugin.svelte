@@ -233,6 +233,7 @@
   let profileClickStatus: string | null = null;
   let modelAgreement: ModelAgreementSummary | null = null;
   let loading = false;
+  let routeFetchSeq = 0;
   let errorMsg: string | null = null;
   let copyFeedback: string | null = null;
 
@@ -1222,13 +1223,18 @@
       errorMsg = 'Enter at least one valid ICAO airport code.';
       return;
     }
+    const seq = ++routeFetchSeq;
     loading = true;
     errorMsg = null;
     stopSimulation();
     simProgressPct = 0;
     simStep = null;
     try {
-      weatherData = await fetchRouteWeather(codes);
+      const nextWeather = await fetchRouteWeather(codes);
+      if (seq !== routeFetchSeq) return;
+      weatherData = nextWeather;
+      hazardsData = null;
+      rawAlternateCandidates = [];
       recentRoutes = rememberRecentRoute({
         dep: depInput,
         dest: destInput,
@@ -1240,19 +1246,6 @@
       });
 
       const coords = currentRouteCoords();
-      const bbox = computeCorridorBbox(coords, 1.0);
-      if (bbox) {
-        const [haz, alts] = await Promise.all([
-          fetchCorridorHazards(bbox).catch(() => null),
-          fetchCorridorAlternates(bbox).catch(() => null),
-        ]);
-        hazardsData = haz;
-        rawAlternateCandidates = alts?.alternates ?? [];
-      } else {
-        hazardsData = null;
-        rawAlternateCandidates = [];
-      }
-
       const routeKey = coords.map((c) => c.icao).join('>');
       const shouldFit = Boolean(routeKey && routeKey !== lastFittedRouteKey);
       if (shouldFit) {
@@ -1260,14 +1253,58 @@
         focusedLegIndex = null;
         legTailwindsKt = {};
       }
+
+      // Render route, risk band, NavLog, station cards, and client-side winds immediately —
+      // never block the pilot on FAA TFR GeoServer or corridor alternates!
       recomputeAssessment(shouldFit);
+      loading = false;
+
       if (showFuelPrices) {
         void refreshFuelPrices();
       }
+
+      const bbox = computeCorridorBbox(coords, 1.0);
+      if (bbox) {
+        void fetchCorridorHazards(bbox)
+          .then((haz) => {
+            if (seq !== routeFetchSeq || !haz) return;
+            hazardsData = haz;
+            if (verticalProfile && shouldShowLivePirepsAndSigmets()) {
+              const profileCoords = currentRouteCoords();
+              verticalProfile = {
+                ...verticalProfile,
+                pireps: projectPirepsOntoProfile(profileCoords, haz.pireps ?? []),
+              };
+            }
+            renderMapOverlay(false);
+          })
+          .catch(() => {});
+
+        void fetchCorridorAlternates(bbox)
+          .then((alts) => {
+            if (seq !== routeFetchSeq || !alts) return;
+            rawAlternateCandidates = alts.alternates ?? [];
+            vfrAlternates = selectVfrBailoutAlternates({
+              candidates: rawAlternateCandidates,
+              routeCoords: currentRouteCoords(),
+              excludeIcaos: currentRouteCodes(),
+              minimums,
+            });
+            renderMapOverlay(false);
+            if (showFuelPrices) {
+              void refreshFuelPrices();
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
+      if (seq === routeFetchSeq) {
+        errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
+      }
     } finally {
-      loading = false;
+      if (seq === routeFetchSeq) {
+        loading = false;
+      }
     }
   }
 

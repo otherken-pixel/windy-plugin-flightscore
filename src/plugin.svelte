@@ -13,6 +13,20 @@
     type AltitudeOptionRow,
   } from './lib/altitudeOptimizer';
   import {
+    annotateAndFilterAscs,
+    fetchCirrusAscDirectory,
+    fetchFuelPricesBatch,
+    findCheapestStationIcao,
+    formatFuelPrice,
+    formatFuelShortDate,
+    getSelectedFuelQuote,
+    mergeUserCirrusWaypoints,
+    pickFuelStationsForOverlay,
+    type CirrusAscCenter,
+    type FuelTypeSelection,
+    type WindyStationFuel,
+  } from './lib/cirrusAndFuel';
+  import {
     selectVfrBailoutAlternates,
     type QualifiedVfrAlternate,
   } from './lib/corridorAlternates';
@@ -28,12 +42,14 @@
     disconnectFlightScore,
     exchangePairCode,
     fetchSavedFlights,
+    fetchSavedWaypoints,
     getSavedToken,
     openFlightScoreConnectPopup,
     splitSavedFlightWaypoints,
     WindyAuthRevokedError,
     type RemotePersonalMinimums,
     type SavedFlightItem,
+    type SavedUserWaypoint,
   } from './lib/flightscoreLink';
   import {
     buildFlightScoreDeepLink,
@@ -182,6 +198,21 @@
   let showHazardsOnMap = true;
   let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
+  let showCirrusAscs = false;
+  let cirrusAscMode: 'corridor' | 'all' = 'all';
+  let cirrusAscLoading = false;
+  let cirrusAscError: string | null = null;
+  let cirrusAscDirectory: CirrusAscCenter[] = [];
+  let cirrusAscUpdatedAt = '';
+  let cirrusAscLocatorUrl = 'https://locator.cirrusaircraft.com/';
+  let fsUserWaypoints: SavedUserWaypoint[] = [];
+  let selectedAsc: CirrusAscCenter | null = null;
+  let showFuelPrices = false;
+  let fuelType: FuelTypeSelection = '100LL';
+  let fuelLoading = false;
+  let fuelError: string | null = null;
+  let fuelByStation: Record<string, WindyStationFuel> = {};
+  let ascLayers: WindyLeafletLayer[] = [];
   let turboAltitudeBand = cruiseAltFt >= 11000;
   let lastMinFreezingFt: number | null = null;
   let selectedPirep: ProjectedPirep | null = null;
@@ -523,11 +554,15 @@
     // 3. Optional VFR Bailout / Alternate pins
     if (showAlternatesOnMap && vfrAlternates.length && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
       for (const alt of vfrAlternates) {
+        const altQuote = showFuelPrices ? getSelectedFuelQuote(fuelByStation[alt.icao.toUpperCase()], fuelType) : null;
+        const altPriceHtml = altQuote
+          ? `<span style="color:#8ED48F;margin-left:3px;">${formatFuelPrice(altQuote.priceDollars)}</span>`
+          : '';
         const altIcon = L.divIcon({
           className: 'fs-alt-pin-wrap',
-          html: `<div style="padding:1px 5px;border-radius:999px;background:rgba(20,83,45,0.92);border:1px solid #4ade80;color:#dcfce7;font:700 9px/1.2 system-ui,sans-serif;white-space:nowrap;">ALT ${alt.icao}</div>`,
-          iconSize: [60, 16],
-          iconAnchor: [30, 8],
+          html: `<div style="padding:1px 6px;border-radius:999px;background:rgba(23,48,28,0.94);border:1px solid #8ED48F;color:#EEEAE2;font:700 9px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;">ALT ${alt.icao}${altPriceHtml}</div>`,
+          iconSize: [altQuote ? 92 : 60, 16],
+          iconAnchor: [altQuote ? 46 : 30, 8],
         });
         const am = L.marker([alt.lat, alt.lon], { icon: altIcon });
         am.addTo(map);
@@ -553,19 +588,33 @@
       }
     }
 
-    // 5. Flight-category colored station pills
+    // 5. Flight-category colored station pills (with optional live fuel price)
+    const routeCheapest = showFuelPrices
+      ? findCheapestStationIcao(
+          weatherData.stations.map((s) => s.icao),
+          fuelByStation,
+          fuelType,
+        )
+      : null;
     for (const st of weatherData.stations) {
       if (!st.airport) continue;
       const evalRow = assessment.stations.find((e) => e.icao === st.icao);
       const cat = evalRow?.flightCategory ?? 'UNAVAILABLE';
       const color = CAT_COLOR[cat] ?? CAT_COLOR.UNAVAILABLE;
+      const fuelQuote = showFuelPrices
+        ? getSelectedFuelQuote(fuelByStation[st.icao.toUpperCase()], fuelType)
+        : null;
+      const isCheapest = Boolean(fuelQuote && routeCheapest === st.icao.toUpperCase());
+      const priceSpan = fuelQuote
+        ? `<span style="color:${isCheapest ? '#8ED48F' : '#EEEAE2'};font-weight:700;margin-left:3px;padding-left:4px;border-left:1px solid rgba(255,255,255,0.18);">${formatFuelPrice(fuelQuote.priceDollars)}</span>`
+        : '';
 
       if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
         const icon = L.divIcon({
           className: 'fs-map-pin-wrap',
-          html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(15,23,42,0.92);border:1.5px solid ${color};color:#f8fafc;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}</div>`,
-          iconSize: [64, 22],
-          iconAnchor: [32, 11],
+          html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(18,20,22,0.94);border:1.5px solid ${color};color:#EEEAE2;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}${priceSpan}</div>`,
+          iconSize: [fuelQuote ? 106 : 64, 22],
+          iconAnchor: [fuelQuote ? 53 : 32, 11],
         });
         const marker = L.marker([st.airport.lat, st.airport.lon], { icon });
         marker.addTo(map);
@@ -583,9 +632,168 @@
       }
     }
 
+    renderCirrusAscOverlay();
+
     if (fitToRoute) {
       fitMapToCoords(coords);
     }
+  }
+
+  function clearCirrusAscOverlay(): void {
+    for (const layer of ascLayers) {
+      try {
+        map.removeLayer(layer);
+      } catch {
+        /* ignore */
+      }
+    }
+    ascLayers = [];
+  }
+
+  function computeVisibleCirrusAscs(): CirrusAscCenter[] {
+    if (!showCirrusAscs || !cirrusAscDirectory.length) return [];
+    const merged = mergeUserCirrusWaypoints(cirrusAscDirectory, fsUserWaypoints);
+    const coords = currentRouteCoords();
+    const effectiveMode: 'corridor' | 'all' = coords.length ? cirrusAscMode : 'all';
+    return annotateAndFilterAscs(merged, coords, effectiveMode, 60);
+  }
+
+  function renderCirrusAscOverlay(): void {
+    clearCirrusAscOverlay();
+    if (!showCirrusAscs || !window.L) return;
+    const L = window.L;
+    if (typeof L.divIcon !== 'function' || typeof L.marker !== 'function') return;
+
+    const visible = computeVisibleCirrusAscs();
+    for (const asc of visible) {
+      const isFactory = asc.tier === 'factory';
+      const borderColor = isFactory ? '#E8B84E' : asc.source === 'flightscore' ? '#8ED48F' : '#9BBDEC';
+      const badgeText = isFactory ? '★' : 'ASC';
+      const quote = showFuelPrices ? getSelectedFuelQuote(fuelByStation[asc.icao.toUpperCase()], fuelType) : null;
+      const pricePart = quote
+        ? `<span style="color:#8ED48F;margin-left:3px;padding-left:3px;border-left:1px solid rgba(255,255,255,0.18);">${formatFuelPrice(quote.priceDollars)}</span>`
+        : '';
+      const icon = L.divIcon({
+        className: 'fs-asc-pin-wrap',
+        html: `<div style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;background:rgba(18,20,22,0.92);border:1.5px solid ${borderColor};color:#EEEAE2;font:700 10px/1.25 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:pointer;"><span style="color:${borderColor};">${badgeText}</span><span>${asc.icao}</span>${pricePart}</div>`,
+        iconSize: [quote ? 104 : 68, 18],
+        iconAnchor: [quote ? 52 : 34, 9],
+      });
+      const marker = L.marker([asc.lat, asc.lon], { icon }) as WindyLeafletLayer & {
+        on?: (ev: string, fn: () => void) => void;
+      };
+      if (typeof marker.on === 'function') {
+        marker.on('click', () => {
+          selectedAsc = asc;
+        });
+      }
+      marker.addTo(map);
+      ascLayers.push(marker);
+    }
+  }
+
+  async function ensureCirrusAscDirectory(): Promise<void> {
+    if (cirrusAscDirectory.length) return;
+    cirrusAscLoading = true;
+    cirrusAscError = null;
+    try {
+      const res = await fetchCirrusAscDirectory();
+      cirrusAscDirectory = res.centers;
+      cirrusAscUpdatedAt = res.updatedAt;
+      cirrusAscLocatorUrl = res.locatorUrl;
+    } catch (err) {
+      cirrusAscError = err instanceof Error ? err.message : 'Unable to load Cirrus ASCs.';
+    } finally {
+      cirrusAscLoading = false;
+    }
+  }
+
+  async function refreshFuelPrices(): Promise<void> {
+    if (!showFuelPrices) return;
+    const visibleAscs = computeVisibleCirrusAscs();
+    const stations = pickFuelStationsForOverlay({
+      routeCodes: currentRouteCodes(),
+      alternateCodes: vfrAlternates.map((a) => a.icao),
+      visibleAscs,
+      maxStations: 15,
+    });
+    if (!stations.length) return;
+    const missing = stations.filter((s) => !fuelByStation[s]);
+    if (!missing.length) {
+      if (weatherData) renderMapOverlay(false);
+      else renderCirrusAscOverlay();
+      return;
+    }
+    fuelLoading = true;
+    fuelError = null;
+    try {
+      const res = await fetchFuelPricesBatch(missing);
+      fuelByStation = { ...fuelByStation, ...res.stations };
+      if (weatherData) renderMapOverlay(false);
+      else renderCirrusAscOverlay();
+    } catch (err) {
+      fuelError = err instanceof Error ? err.message : 'Unable to fetch AirNav fuel prices.';
+    } finally {
+      fuelLoading = false;
+    }
+  }
+
+  async function handleToggleCirrusAscs(): Promise<void> {
+    showCirrusAscs = !showCirrusAscs;
+    if (!showCirrusAscs) {
+      selectedAsc = null;
+      clearCirrusAscOverlay();
+      return;
+    }
+    if (currentRouteCoords().length > 0 && cirrusAscDirectory.length === 0) {
+      cirrusAscMode = 'corridor';
+    }
+    await ensureCirrusAscDirectory();
+    renderCirrusAscOverlay();
+    if (showFuelPrices) {
+      void refreshFuelPrices();
+    }
+  }
+
+  function handleSetCirrusAscMode(mode: 'corridor' | 'all'): void {
+    cirrusAscMode = mode;
+    renderCirrusAscOverlay();
+    if (showFuelPrices) {
+      void refreshFuelPrices();
+    }
+  }
+
+  async function handleToggleFuelPrices(): Promise<void> {
+    showFuelPrices = !showFuelPrices;
+    if (!showFuelPrices) {
+      fuelError = null;
+      if (weatherData) renderMapOverlay(false);
+      else renderCirrusAscOverlay();
+      return;
+    }
+    await refreshFuelPrices();
+  }
+
+  function handleSelectFuelType(next: FuelTypeSelection): void {
+    fuelType = next;
+    if (weatherData) renderMapOverlay(false);
+    else renderCirrusAscOverlay();
+  }
+
+  function handleAddAscAsStop(icao: string): void {
+    const code = icao.trim().toUpperCase();
+    if (!code) return;
+    const existing = [
+      depInput.trim().toUpperCase(),
+      ...parseStopsList(),
+      destInput.trim().toUpperCase(),
+    ];
+    if (!existing.includes(code)) {
+      const stops = [...parseStopsList(), code].slice(0, 6);
+      stopsInput = stops.join(', ');
+    }
+    selectedAsc = null;
+    void refreshWeather();
   }
 
   async function refreshClientSideProfileAndWinds(coords: RouteCoordPoint[]): Promise<void> {
@@ -941,6 +1149,9 @@
         legTailwindsKt = {};
       }
       recomputeAssessment(shouldFit);
+      if (showFuelPrices) {
+        void refreshFuelPrices();
+      }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
     } finally {
@@ -992,10 +1203,17 @@
     fsFlightsLoading = true;
     fsFlightsError = null;
     try {
-      const res = await fetchSavedFlights();
+      const [res, wps] = await Promise.all([
+        fetchSavedFlights(),
+        fetchSavedWaypoints().catch(() => [] as SavedUserWaypoint[]),
+      ]);
       fsLinked = true;
       fsSavedFlights = res.flights;
       fsRemoteMinimums = res.personalMinimums ?? null;
+      fsUserWaypoints = wps;
+      if (showCirrusAscs) {
+        renderCirrusAscOverlay();
+      }
     } catch (err) {
       if (err instanceof WindyAuthRevokedError) {
         fsLinked = false;
@@ -1048,8 +1266,12 @@
     fsSavedFlights = [];
     fsSelectedFlightId = '';
     fsRemoteMinimums = null;
+    fsUserWaypoints = [];
     fsMinimumsSyncedMsg = null;
     fsFlightsError = null;
+    if (showCirrusAscs) {
+      renderCirrusAscOverlay();
+    }
   }
 
   function handleSyncRemoteMinimums(): void {
@@ -1382,6 +1604,23 @@
     activeMagCourseDeg != null
       ? checkCruiseAltHemisphericCompliance(cruiseAltFt, flightRules, activeMagCourseDeg)
       : { compliant: true, suggestedAltFt: null, hint: null };
+  $: visibleCirrusAscCount =
+    showCirrusAscs && cirrusAscDirectory.length
+      ? annotateAndFilterAscs(
+          mergeUserCirrusWaypoints(cirrusAscDirectory, fsUserWaypoints),
+          weatherData ? currentRouteCoords() : [],
+          weatherData && currentRouteCoords().length ? cirrusAscMode : 'all',
+          60,
+        ).length
+      : 0;
+  $: cheapestRouteFuelIcao =
+    showFuelPrices && assessment?.stations.length
+      ? findCheapestStationIcao(
+          assessment.stations.map((s) => s.icao),
+          fuelByStation,
+          fuelType,
+        )
+      : null;
 
   onMount(() => {
     store.on('level', onLevelChange);
@@ -1406,6 +1645,7 @@
     store.off('product', onProductChange);
     singleclick.off(config.name, onMapSingleClick);
     clearMapOverlay();
+    clearCirrusAscOverlay();
   });
 </script>
 
@@ -2216,6 +2456,171 @@
         Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(0, 16)}Z
       </p>
       <div class="fs-row fs-wrap">
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={showCirrusAscs}
+          disabled={cirrusAscLoading}
+          on:click={handleToggleCirrusAscs}
+        >
+          {#if cirrusAscLoading}
+            Loading ASCs…
+          {:else if showCirrusAscs}
+            Cirrus ASCs ({visibleCirrusAscCount})
+          {:else}
+            Cirrus ASCs
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={showFuelPrices}
+          disabled={fuelLoading}
+          on:click={handleToggleFuelPrices}
+        >
+          {#if fuelLoading}
+            Loading Fuel…
+          {:else if showFuelPrices}
+            Fuel Prices ({fuelType})
+          {:else}
+            Fuel Prices
+          {/if}
+        </button>
+        {#if showFuelPrices}
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={fuelType === '100LL'}
+            on:click={() => handleSelectFuelType('100LL')}
+          >
+            100LL
+          </button>
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={fuelType === 'Jet-A'}
+            on:click={() => handleSelectFuelType('Jet-A')}
+          >
+            Jet-A
+          </button>
+        {/if}
+      </div>
+      {#if showCirrusAscs}
+        <div class="fs-row fs-wrap fs-sub-row">
+          {#if weatherData && currentRouteCoords().length}
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={cirrusAscMode === 'corridor'}
+              on:click={() => handleSetCirrusAscMode('corridor')}
+            >
+              Corridor (±60 NM)
+            </button>
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={cirrusAscMode === 'all'}
+              on:click={() => handleSetCirrusAscMode('all')}
+            >
+              All US ({cirrusAscDirectory.length})
+            </button>
+          {/if}
+          <a
+            class="fs-link-btn"
+            href={cirrusAscLocatorUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Cirrus Locator ↗
+          </a>
+        </div>
+        {#if cirrusAscError}
+          <p class="fs-note fs-warn" role="alert">{cirrusAscError}</p>
+        {:else}
+          <p class="fs-note">
+            Click any ★/ASC pin for details or to add as a stop. Snapshot{cirrusAscUpdatedAt ? ` (${cirrusAscUpdatedAt})` : ''} — confirm current ASC authorization with facility.
+          </p>
+        {/if}
+      {/if}
+      {#if selectedAsc}
+        {@const ascFuel = fuelByStation[selectedAsc.icao.toUpperCase()]}
+        {@const ascQuote = showFuelPrices ? getSelectedFuelQuote(ascFuel, fuelType) : null}
+        <div class="fs-asc-detail">
+          <div class="fs-section-head">
+            <div class="fs-band-pills">
+              <strong class="fs-mono">{selectedAsc.icao}</strong>
+              <span class="fs-asc-tier" data-tier={selectedAsc.tier}>
+                {selectedAsc.tier === 'factory'
+                  ? 'Factory SC'
+                  : selectedAsc.tier === 'platinum'
+                    ? 'Platinum ASC'
+                    : selectedAsc.source === 'flightscore'
+                      ? 'FlightScore ASC'
+                      : 'Cirrus ASC'}
+              </span>
+              {#if selectedAsc.visionJet}
+                <span class="fs-asc-tier" data-tier="vj">SF50</span>
+              {/if}
+            </div>
+            <button type="button" class="fs-link-btn" on:click={() => (selectedAsc = null)}>
+              Close
+            </button>
+          </div>
+          <p class="fs-metrics">{selectedAsc.name}</p>
+          <p class="fs-note">
+            {#if selectedAsc.city || selectedAsc.state}
+              {selectedAsc.city}{selectedAsc.city && selectedAsc.state ? ', ' : ''}{selectedAsc.state}
+            {/if}
+            {#if selectedAsc.distanceFromRouteNm != null}
+              {selectedAsc.city || selectedAsc.state ? ' · ' : ''}{selectedAsc.distanceFromRouteNm} NM off route
+            {/if}
+          </p>
+          {#if selectedAsc.notes}
+            <p class="fs-note">{selectedAsc.notes}</p>
+          {/if}
+          {#if ascQuote}
+            <p class="fs-mono fs-fuel-line">
+              {fuelType} <strong>{formatFuelPrice(ascQuote.priceDollars)}</strong> · {ascQuote.fboName}
+              {#if ascQuote.serviceType}({ascQuote.serviceType}){/if}
+              · {formatFuelShortDate(ascQuote.date)}
+            </p>
+          {/if}
+          <div class="fs-row fs-wrap">
+            <button
+              type="button"
+              class="fs-chip fs-chip--active"
+              on:click={() => selectedAsc && handleAddAscAsStop(selectedAsc.icao)}
+            >
+              + Add {selectedAsc.icao} as Stop
+            </button>
+            <button
+              type="button"
+              class="fs-chip"
+              on:click={() => selectedAsc && handlePanToCoords(selectedAsc.lat, selectedAsc.lon)}
+            >
+              Center Map
+            </button>
+            <a
+              class="fs-link-btn"
+              href={`https://www.airnav.com/airport/${selectedAsc.icao.toUpperCase()}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              AirNav ↗
+            </a>
+          </div>
+        </div>
+      {/if}
+      {#if showFuelPrices}
+        {#if fuelError}
+          <p class="fs-note fs-warn" role="alert">{fuelError}</p>
+        {:else}
+          <p class="fs-note">
+            AirNav {fuelType} lowest reported prices on route, alternates &amp; corridor ASCs. Verify current pump price &amp; availability with FBO before departure.
+          </p>
+        {/if}
+      {/if}
+      <div class="fs-row fs-wrap">
         <button type="button" class="fs-chip" on:click={handleFitRoute}>
           Fit Route
         </button>
@@ -2320,6 +2725,42 @@
             </p>
           {:else if st.sourceTier !== 'MODEL' && st.tafAtEtd.reason}
             <p class="fs-note">TAF @ ETD: {st.tafAtEtd.reason}</p>
+          {/if}
+          {#if showFuelPrices}
+            {@const stFuel = fuelByStation[st.icao.toUpperCase()]}
+            {@const stQuote = getSelectedFuelQuote(stFuel, fuelType)}
+            {#if stQuote}
+              <div class="fs-fuel-row">
+                <span class="fs-mono fs-fuel-line">
+                  {fuelType} <strong>{formatFuelPrice(stQuote.priceDollars)}</strong> · {stQuote.fboName}{#if stQuote.serviceType} ({stQuote.serviceType}){/if} · {formatFuelShortDate(stQuote.date)}
+                </span>
+                <div class="fs-band-pills">
+                  {#if cheapestRouteFuelIcao === st.icao.toUpperCase()}
+                    <span class="fs-best-fuel-pill">Best Fuel</span>
+                  {/if}
+                  <a
+                    class="fs-link-btn"
+                    href={stFuel?.airnavUrl ?? `https://www.airnav.com/airport/${st.icao.toUpperCase()}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    AirNav ↗
+                  </a>
+                </div>
+              </div>
+            {:else if !fuelLoading && stFuel}
+              <p class="fs-note">
+                {fuelType}: no AirNav price reported ·
+                <a
+                  class="fs-link-btn"
+                  href={stFuel.airnavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  AirNav ↗
+                </a>
+              </p>
+            {/if}
           {/if}
           {#if st.sourceTier !== 'MODEL' && st.modelOutlook?.available}
             <p class="fs-mono fs-note">
@@ -2993,5 +3434,60 @@
     font-size: 13px;
     font-weight: 700;
     text-decoration: none;
+  }
+  .fs-sub-row {
+    align-items: center;
+    gap: 6px;
+  }
+  .fs-asc-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border-strong);
+  }
+  .fs-asc-tier {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--fs-card-mid);
+    color: var(--fs-blue);
+    border: 1px solid var(--fs-border);
+  }
+  .fs-asc-tier[data-tier='factory'] {
+    background: var(--fs-tmod);
+    color: var(--fs-mod);
+    border-color: rgba(232, 184, 78, 0.35);
+  }
+  .fs-asc-tier[data-tier='vj'] {
+    background: var(--fs-card-high);
+    color: var(--fs-ink);
+  }
+  .fs-fuel-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
+  }
+  .fs-fuel-line {
+    margin: 0;
+    font-size: 11px;
+    color: var(--fs-ink);
+  }
+  .fs-best-fuel-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--fs-tlow);
+    color: var(--fs-low);
   }
 </style>

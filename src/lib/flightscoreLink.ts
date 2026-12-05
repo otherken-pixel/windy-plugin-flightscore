@@ -72,6 +72,16 @@ export interface WindyFlightsResponse {
   syncedAt: string;
 }
 
+export interface SavedUserWaypoint {
+  id: string;
+  name: string;
+  icao: string | null;
+  lat: number;
+  lon: number;
+  group: string | null;
+  notes: string | null;
+}
+
 export class WindyAuthRevokedError extends Error {
   constructor(message = 'FlightScore link was disconnected. Connect again to sync flights.') {
     super(message);
@@ -210,6 +220,22 @@ export async function fetchSavedFlights(
         : undefined,
     syncedAt: typeof body.syncedAt === 'string' ? body.syncedAt : new Date().toISOString(),
   };
+}
+
+/** Pull read-only user waypoints (e.g. imported Cirrus ASC KMLs) for the linked FlightScore account. */
+export async function fetchSavedWaypoints(
+  apiUrl = DEFAULT_WINDY_ACCOUNT_API_URL,
+): Promise<SavedUserWaypoint[]> {
+  const token = getSavedToken();
+  if (!token) return [];
+  const res = await fetch(`${apiUrl.replace(/\/+$/, '')}/waypoints`, {
+    method: 'GET',
+    credentials: 'omit',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return [];
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return Array.isArray(body.waypoints) ? (body.waypoints as SavedUserWaypoint[]) : [];
 }
 
 /** Self-revoke the current link and always clear local token even if offline. */

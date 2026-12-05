@@ -19,6 +19,9 @@ export const DEFAULT_WINDY_ACCOUNT_API_URL =
   env.VITE_WINDY_ACCOUNT_API_URL?.trim() ||
   'https://us-east1-flightscore-ca7e0.cloudfunctions.net/windyAccountApi';
 
+export const DEFAULT_WINDY_CONNECT_URL =
+  env.VITE_WINDY_CONNECT_URL?.trim() || `${DEFAULT_WINDY_ACCOUNT_API_URL.replace(/\/+$/, '')}/connect`;
+
 const FSW_TOKEN_RE = /^fsw_[0-9a-f]{64}$/;
 
 export interface WindyAccountLinkMeta {
@@ -109,17 +112,22 @@ export function clearSavedToken(): void {
  */
 export function openFlightScoreConnectPopup(
   onLinked: (token: string, link: WindyAccountLinkMeta | null) => void,
-  appOrigin = DEFAULT_FLIGHTSCORE_CONNECT_ORIGIN,
+  connectUrl = DEFAULT_WINDY_CONNECT_URL,
 ): () => void {
-  const cleanOrigin = appOrigin.replace(/\/+$/, '');
+  const allowedOrigins = new Set<string>([DEFAULT_FLIGHTSCORE_CONNECT_ORIGIN.replace(/\/+$/, '')]);
+  try {
+    allowedOrigins.add(new URL(connectUrl).origin);
+  } catch {
+    /* ignore */
+  }
   const popup = window.open(
-    `${cleanOrigin}/windy/connect`,
+    connectUrl,
     'flightscore_windy_connect',
-    'width=520,height=680,noopener=no',
+    'width=480,height=680,noopener=no',
   );
 
   const onMessage = (event: MessageEvent): void => {
-    if (event.origin !== cleanOrigin) return;
+    if (!allowedOrigins.has(event.origin)) return;
     if (popup && event.source && event.source !== popup) return;
     const data = event.data as Record<string, unknown> | null;
     if (!data || data.type !== 'flightscore:windy-linked') return;

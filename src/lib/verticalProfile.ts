@@ -46,6 +46,9 @@ const TEMP_LEVELS_FT: ReadonlyArray<{ key: string; altFt: number }> = [
   { key: 'temp-700h', altFt: 10000 },
   { key: 'temp-600h', altFt: 14000 },
   { key: 'temp-500h', altFt: 18000 },
+  { key: 'temp-400h', altFt: 24000 },
+  { key: 'temp-300h', altFt: 30000 },
+  { key: 'temp-200h', altFt: 39000 },
 ];
 
 /** Evenly sample N points along a multi-leg route with cumulative distance in NM. */

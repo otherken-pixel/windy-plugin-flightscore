@@ -124,6 +124,9 @@ const WINDY_PRESSURE_LEVELS_FT: ReadonlyArray<{ code: string; altFt: number }> =
   { code: '700h', altFt: 10000 },
   { code: '600h', altFt: 14000 },
   { code: '500h', altFt: 18000 },
+  { code: '400h', altFt: 24000 },
+  { code: '300h', altFt: 30000 },
+  { code: '200h', altFt: 39000 },
 ];
 
 /**

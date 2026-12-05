@@ -11,6 +11,7 @@
  */
 
 export type FlightRulesMode = 'VFR' | 'IFR';
+export type AltitudeBandMode = 'standard' | 'turbo' | 'flightLevels';
 
 export interface FaaHemisphericSummary {
   eastbound: boolean;
@@ -20,6 +21,7 @@ export interface FaaHemisphericSummary {
   badgeLabel: string;
   standardLabel: string;
   turboLabel: string;
+  flightLevelsLabel: string;
 }
 
 export interface CruiseAltComplianceResult {
@@ -82,32 +84,43 @@ export function buildFaaCruiseLadder(
       : [4500, 6500, 8500, 10500, 12500, 14500, 16500];
   }
   return east
-    ? [3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000]
-    : [4000, 6000, 8000, 10000, 12000, 14000, 16000];
+    ? [3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000, 19000, 21000, 23000, 25000, 27000, 29000, 31000]
+    : [4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000, 22000, 24000, 26000, 28000, 30000];
 }
 
-/** 4-rung Sweet Spot matrix altitudes (Standard or Turbo/O2) aligned to FAA hemispheric rules. */
+/** 4-rung Sweet Spot matrix altitudes (Standard, Turbo/O2, or IFR Flight Levels up to FL310). */
 export function getFaaMatrixAltitudes(
   flightRules: FlightRulesMode,
   magneticCourseDeg: number,
-  turboBand = false,
+  band: AltitudeBandMode | boolean = 'standard',
 ): number[] {
+  const mode: AltitudeBandMode =
+    typeof band === 'boolean' ? (band ? 'turbo' : 'standard') : band;
   const east = isEastboundMagnetic(magneticCourseDeg);
   if (flightRules === 'VFR') {
-    if (turboBand) {
+    if (mode === 'turbo' || mode === 'flightLevels') {
       return east ? [11500, 13500, 15500, 17500] : [10500, 12500, 14500, 16500];
     }
     return east ? [5500, 7500, 9500, 11500] : [4500, 6500, 8500, 10500];
   }
-  if (turboBand) {
+  if (mode === 'flightLevels') {
+    return east ? [19000, 23000, 27000, 31000] : [18000, 22000, 26000, 30000];
+  }
+  if (mode === 'turbo') {
     return east ? [11000, 13000, 15000, 17000] : [10000, 12000, 14000, 16000];
   }
   return east ? [5000, 7000, 9000, 11000] : [4000, 6000, 8000, 10000];
 }
 
-function fmtK(altFt: number): string {
+export function formatAltShort(altFt: number): string {
+  if (altFt >= 18000) return `FL${Math.round(altFt / 100)}`;
   const k = altFt / 1000;
   return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+}
+
+export function formatFlightLevelOrFt(altFt: number): string {
+  if (altFt >= 18000) return `FL${Math.round(altFt / 100)}`;
+  return `${altFt.toLocaleString()} ft`;
 }
 
 export function describeFaaHemisphericRule(
@@ -125,8 +138,9 @@ export function describeFaaHemisphericRule(
       : east
         ? 'odd thousands'
         : 'even thousands';
-  const std = getFaaMatrixAltitudes(flightRules, mc, false);
-  const turbo = getFaaMatrixAltitudes(flightRules, mc, true);
+  const std = getFaaMatrixAltitudes(flightRules, mc, 'standard');
+  const turbo = getFaaMatrixAltitudes(flightRules, mc, 'turbo');
+  const fl = getFaaMatrixAltitudes('IFR', mc, 'flightLevels');
 
   return {
     eastbound: east,
@@ -134,19 +148,29 @@ export function describeFaaHemisphericRule(
     directionLabel,
     ruleShort,
     badgeLabel: `${flightRules} ${directionLabel} · ${String(mc).padStart(3, '0')}°M`,
-    standardLabel: `Standard (${fmtK(std[0])}–${fmtK(std[std.length - 1])})`,
-    turboLabel: `Turbo/O2 (${fmtK(turbo[0])}–${fmtK(turbo[turbo.length - 1])})`,
+    standardLabel: `Standard (${formatAltShort(std[0])}–${formatAltShort(std[std.length - 1])})`,
+    turboLabel: `Turbo/O2 (${formatAltShort(turbo[0])}–${formatAltShort(turbo[turbo.length - 1])})`,
+    flightLevelsLabel: `Flight Levels (${formatAltShort(fl[0])}–${formatAltShort(fl[fl.length - 1])})`,
   };
 }
 
-/** Check whether a pilot's chosen cruise altitude aligns with FAA § 91.159 / § 91.179. */
+/** Check whether a pilot's chosen cruise altitude aligns with FAA § 91.159 / § 91.179 (up to FL310). */
 export function checkCruiseAltHemisphericCompliance(
   cruiseAltFt: number,
   flightRules: FlightRulesMode,
   magneticCourseDeg: number,
 ): CruiseAltComplianceResult {
-  if (!Number.isFinite(cruiseAltFt) || cruiseAltFt < 3000 || cruiseAltFt >= 18000) {
+  if (!Number.isFinite(cruiseAltFt) || cruiseAltFt < 3000 || cruiseAltFt > 31000) {
     return { compliant: true, suggestedAltFt: null, hint: null };
+  }
+  if (flightRules === 'VFR' && cruiseAltFt >= 18000) {
+    const ladder = buildFaaCruiseLadder('VFR', magneticCourseDeg);
+    const highestVfr = ladder[ladder.length - 1];
+    return {
+      compliant: false,
+      suggestedAltFt: highestVfr,
+      hint: `Class A (FL180+) requires IFR (14 CFR §91.135) — switch to IFR or use ${highestVfr.toLocaleString()} ft VFR`,
+    };
   }
   const ladder = buildFaaCruiseLadder(flightRules, magneticCourseDeg);
   if (ladder.includes(cruiseAltFt)) {
@@ -166,6 +190,6 @@ export function checkCruiseAltHemisphericCompliance(
   return {
     compliant: false,
     suggestedAltFt: nearest,
-    hint: `FAA ${cfr} (${info.badgeLabel}): ${info.ruleShort} — e.g. ${nearest.toLocaleString()} ft`,
+    hint: `FAA ${cfr} (${info.badgeLabel}): ${info.ruleShort} — e.g. ${formatFlightLevelOrFt(nearest)}`,
   };
 }

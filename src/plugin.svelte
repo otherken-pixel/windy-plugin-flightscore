@@ -36,7 +36,10 @@
     buildFaaCruiseLadder,
     checkCruiseAltHemisphericCompliance,
     describeFaaHemisphericRule,
+    formatAltShort,
+    formatFlightLevelOrFt,
     trueToMagneticCourseDeg,
+    type AltitudeBandMode,
   } from './lib/faaAltitudes';
   import {
     applyRemoteMinimumsToLocal,
@@ -219,7 +222,12 @@
   let selectedFuelAirport: CorridorFuelAirport | null = null;
   let ascLayers: WindyLeafletLayer[] = [];
   let fuelLayers: WindyLeafletLayer[] = [];
-  let turboAltitudeBand = cruiseAltFt >= 11000;
+  let altitudeBand: AltitudeBandMode =
+    cruiseAltFt >= 18000 && flightRules === 'IFR'
+      ? 'flightLevels'
+      : cruiseAltFt >= 11000
+        ? 'turbo'
+        : 'standard';
   let lastMinFreezingFt: number | null = null;
   let selectedPirep: ProjectedPirep | null = null;
   let profileClickStatus: string | null = null;
@@ -1111,7 +1119,7 @@
         windowSlots,
         altitudeOptions,
         freezingLevelFt: minFrz,
-        turboBand: turboAltitudeBand,
+        altitudeBand,
         flightRules,
         magneticCourseDeg: activeMagCourseDeg,
       });
@@ -1128,7 +1136,7 @@
 
       verticalProfile = {
         totalDistNm: sampledTotalNm,
-        maxAltFt: Math.min(24000, Math.ceil(maxFeatureAlt / 2000) * 2000),
+        maxAltFt: Math.min(34000, Math.ceil(maxFeatureAlt / 2000) * 2000),
         cruiseAltFt,
         samples,
         pireps: projectedPireps,
@@ -1193,7 +1201,7 @@
         windowSlots,
         altitudeOptions,
         freezingLevelFt: lastMinFreezingFt,
-        turboBand: turboAltitudeBand,
+        altitudeBand,
         flightRules,
         magneticCourseDeg: activeMagCourseDeg,
       });
@@ -1548,13 +1556,22 @@
   }
 
   function handleToggleTurboBand(): void {
-    turboAltitudeBand = !turboAltitudeBand;
+    if (flightRules === 'IFR') {
+      altitudeBand =
+        altitudeBand === 'standard'
+          ? 'turbo'
+          : altitudeBand === 'turbo'
+            ? 'flightLevels'
+            : 'standard';
+    } else {
+      altitudeBand = altitudeBand === 'standard' ? 'turbo' : 'standard';
+    }
     if (windowSlots.length) {
       sweetSpot = buildSweetSpotMatrix({
         windowSlots,
         altitudeOptions,
         freezingLevelFt: lastMinFreezingFt,
-        turboBand: turboAltitudeBand,
+        altitudeBand,
         flightRules,
         magneticCourseDeg: activeMagCourseDeg,
       });
@@ -2345,7 +2362,7 @@
         on:click={handleProfileSvgClick}
       >
         <!-- Altitude grid lines -->
-        {#each [0, 5000, 10000, 15000, 20000] as altTick}
+        {#each (verticalProfile.maxAltFt > 22000 ? [0, 6000, 12000, 18000, 24000, 30000] : [0, 5000, 10000, 15000, 20000]) as altTick}
           {#if altTick <= verticalProfile.maxAltFt}
             <line
               x1={PAD_L}
@@ -2362,7 +2379,7 @@
               fill="#A29E93"
               font-size="7"
             >
-              {altTick === 0 ? '0' : `${altTick / 1000}k`}
+              {altTick === 0 ? '0' : formatAltShort(altTick)}
             </text>
           {/if}
         {/each}
@@ -2437,7 +2454,7 @@
         {/each}
       </svg>
       <p class="fs-note">
-        White: Cruise ({cruiseAltFt.toLocaleString()} ft) · Dashed blue: 0°C · Gray: Clouds/Terrain · Click dot to read PIREP ({verticalProfile.pireps.length})
+        White: Cruise ({formatFlightLevelOrFt(cruiseAltFt)}) · Dashed blue: 0°C · Gray: Clouds/Terrain · Click dot to read PIREP ({verticalProfile.pireps.length})
       </p>
       {#if profileClickStatus}
         <p class="fs-note fs-mono">{profileClickStatus}</p>
@@ -2491,16 +2508,20 @@
         <button
           type="button"
           class="fs-chip"
-          class:fs-chip--active={turboAltitudeBand}
+          class:fs-chip--active={altitudeBand !== 'standard'}
           on:click={handleToggleTurboBand}
         >
           {faaRule
-            ? turboAltitudeBand
-              ? faaRule.turboLabel
-              : faaRule.standardLabel
-            : turboAltitudeBand
-              ? 'Turbo/O2 (11k–17k)'
-              : 'Standard (5k–11k)'}
+            ? altitudeBand === 'flightLevels' && flightRules === 'IFR'
+              ? faaRule.flightLevelsLabel
+              : altitudeBand === 'turbo'
+                ? faaRule.turboLabel
+                : faaRule.standardLabel
+            : altitudeBand === 'flightLevels' && flightRules === 'IFR'
+              ? 'Flight Levels (FL190–FL310)'
+              : altitudeBand === 'turbo'
+                ? 'Turbo/O2 (11k–17k)'
+                : 'Standard (5k–11k)'}
         </button>
       </div>
       {#if openSections.sweetSpot}
@@ -2518,7 +2539,7 @@
           </div>
           {#each sweetSpot.altitudes as altFt, r}
             <div class="fs-matrix-row">
-              <span class="fs-mono fs-matrix-alt">{Number.isInteger(altFt / 1000) ? `${altFt / 1000}k` : `${(altFt / 1000).toFixed(1)}k`}</span>
+              <span class="fs-mono fs-matrix-alt">{formatAltShort(altFt)}</span>
               {#each sweetSpot.cells[r] as cell}
                 <button
                   type="button"
@@ -2575,7 +2596,7 @@
               title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With 45m reserve: ${row.totalWithReserveGal} gal` : ''}
               on:click={() => handleSelectAltitudeRow(row)}
             >
-              <span class="fs-mono fs-alt-ft">{row.altitudeFt.toLocaleString()} ft</span>
+              <span class="fs-mono fs-alt-ft">{formatFlightLevelOrFt(row.altitudeFt)}</span>
               <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
                 {row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt}kt
               </span>

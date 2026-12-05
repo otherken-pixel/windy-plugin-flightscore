@@ -5,7 +5,7 @@
 
 import type { AltitudeOptionRow } from './altitudeOptimizer';
 import type { DepartureWindowSlot, WindowSlotSourceKind } from './departureWindow';
-import { getFaaMatrixAltitudes, type FlightRulesMode } from './faaAltitudes';
+import { getFaaMatrixAltitudes, type AltitudeBandMode, type FlightRulesMode } from './faaAltitudes';
 import type { PreviewBandLabel } from './personalMinimums';
 import { altitudeFtToWindyLevel } from './windyLevels';
 
@@ -31,22 +31,28 @@ export interface SweetSpotMatrix {
 
 export const MATRIX_ALTITUDES_STANDARD = [5000, 7000, 9000, 11000] as const;
 export const MATRIX_ALTITUDES_TURBO = [11000, 13000, 15000, 17000] as const;
+export const MATRIX_ALTITUDES_FLIGHT_LEVELS = [19000, 23000, 27000, 31000] as const;
 
 export function buildSweetSpotMatrix(params: {
   windowSlots: DepartureWindowSlot[];
   altitudeOptions: AltitudeOptionRow[];
   freezingLevelFt: number | null;
   turboBand?: boolean;
+  altitudeBand?: AltitudeBandMode;
   flightRules?: FlightRulesMode;
   magneticCourseDeg?: number | null;
 }): SweetSpotMatrix {
   const slots = params.windowSlots.slice(0, 6);
+  const band: AltitudeBandMode =
+    params.altitudeBand ?? (params.turboBand ? 'turbo' : 'standard');
   const altitudes =
     params.flightRules != null && params.magneticCourseDeg != null
-      ? getFaaMatrixAltitudes(params.flightRules, params.magneticCourseDeg, Boolean(params.turboBand))
-      : params.turboBand
-        ? [...MATRIX_ALTITUDES_TURBO]
-        : [...MATRIX_ALTITUDES_STANDARD];
+      ? getFaaMatrixAltitudes(params.flightRules, params.magneticCourseDeg, band)
+      : band === 'flightLevels'
+        ? [...MATRIX_ALTITUDES_FLIGHT_LEVELS]
+        : band === 'turbo'
+          ? [...MATRIX_ALTITUDES_TURBO]
+          : [...MATRIX_ALTITUDES_STANDARD];
   const altByFt = new Map<number, AltitudeOptionRow>();
   for (const row of params.altitudeOptions) {
     altByFt.set(row.altitudeFt, row);

@@ -21,8 +21,9 @@
     formatFuelShortDate,
     getSelectedFuelQuote,
     mergeUserCirrusWaypoints,
-    pickFuelStationsForOverlay,
+    selectCorridorFuelAirports,
     type CirrusAscCenter,
+    type CorridorFuelAirport,
     type FuelTypeSelection,
     type WindyStationFuel,
   } from './lib/cirrusAndFuel';
@@ -212,7 +213,9 @@
   let fuelLoading = false;
   let fuelError: string | null = null;
   let fuelByStation: Record<string, WindyStationFuel> = {};
+  let selectedFuelAirport: CorridorFuelAirport | null = null;
   let ascLayers: WindyLeafletLayer[] = [];
+  let fuelLayers: WindyLeafletLayer[] = [];
   let turboAltitudeBand = cruiseAltFt >= 11000;
   let lastMinFreezingFt: number | null = null;
   let selectedPirep: ProjectedPirep | null = null;
@@ -635,9 +638,97 @@
     }
 
     renderCirrusAscOverlay();
+    renderCorridorFuelOverlay();
 
     if (fitToRoute) {
       fitMapToCoords(coords);
+    }
+  }
+
+  function clearCorridorFuelOverlay(): void {
+    for (const layer of fuelLayers) {
+      try {
+        map.removeLayer(layer);
+      } catch {
+        /* ignore */
+      }
+    }
+    fuelLayers = [];
+  }
+
+  function computeCorridorFuelAirports(): CorridorFuelAirport[] {
+    const coords = currentRouteCoords();
+    if (!coords.length) return [];
+    const corridorAscs = showCirrusAscs
+      ? annotateAndFilterAscs(
+          mergeUserCirrusWaypoints(cirrusAscDirectory, fsUserWaypoints),
+          coords,
+          'corridor',
+          60,
+        )
+      : [];
+    return selectCorridorFuelAirports({
+      routeCoords: coords,
+      corridorCandidates: rawAlternateCandidates.map((c) => ({
+        icao: c.airport.icao,
+        name: c.airport.name,
+        lat: c.airport.lat,
+        lon: c.airport.lon,
+        city: c.airport.city,
+        state: c.airport.state,
+      })),
+      corridorAscs,
+      corridorNm: 60,
+      maxStations: 24,
+    });
+  }
+
+  function renderCorridorFuelOverlay(): void {
+    clearCorridorFuelOverlay();
+    if (!showFuelPrices || !window.L) return;
+    const L = window.L;
+    if (typeof L.divIcon !== 'function' || typeof L.marker !== 'function') return;
+
+    const airports = computeCorridorFuelAirports();
+    if (!airports.length) return;
+
+    const cheapestIcao = findCheapestStationIcao(
+      airports.map((a) => a.icao),
+      fuelByStation,
+      fuelType,
+    );
+    const visibleAscSet = new Set(computeVisibleCirrusAscs().map((a) => a.icao.toUpperCase()));
+    const visibleAltSet = showAlternatesOnMap
+      ? new Set(vfrAlternates.map((a) => a.icao.toUpperCase()))
+      : new Set<string>();
+
+    for (const apt of airports) {
+      const code = apt.icao.toUpperCase();
+      // Route airports, visible ASCs, and visible VFR Alternates already display their fuel price inline
+      if (apt.isRoute || visibleAscSet.has(code) || visibleAltSet.has(code)) continue;
+      const quote = getSelectedFuelQuote(fuelByStation[code], fuelType);
+      if (!quote) continue;
+
+      const isCheapest = cheapestIcao === code;
+      const border = isCheapest ? '#8ED48F' : 'rgba(238,234,226,0.45)';
+      const priceColor = isCheapest ? '#8ED48F' : '#EEEAE2';
+      const icon = L.divIcon({
+        className: 'fs-fuel-pin-wrap',
+        html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;background:rgba(18,20,22,0.92);border:1.5px solid ${border};color:#EEEAE2;font:700 10px/1.25 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:pointer;"><span style="color:${priceColor};">${formatFuelPrice(quote.priceDollars)}</span><span style="color:#B7B3A8;">${code}</span></div>`,
+        iconSize: [84, 18],
+        iconAnchor: [42, 9],
+      });
+      const marker = L.marker([apt.lat, apt.lon], { icon }) as WindyLeafletLayer & {
+        on?: (ev: string, fn: () => void) => void;
+      };
+      if (typeof marker.on === 'function') {
+        marker.on('click', () => {
+          selectedFuelAirport = apt;
+          selectedAsc = null;
+        });
+      }
+      marker.addTo(map);
+      fuelLayers.push(marker);
     }
   }
 
@@ -712,18 +803,18 @@
 
   async function refreshFuelPrices(): Promise<void> {
     if (!showFuelPrices) return;
-    const visibleAscs = computeVisibleCirrusAscs();
-    const stations = pickFuelStationsForOverlay({
-      routeCodes: currentRouteCodes(),
-      alternateCodes: vfrAlternates.map((a) => a.icao),
-      visibleAscs,
-      maxStations: 15,
-    });
+    const corridorAirports = computeCorridorFuelAirports();
+    const stations = corridorAirports.length
+      ? corridorAirports.map((a) => a.icao)
+      : currentRouteCodes().slice(0, 24);
     if (!stations.length) return;
     const missing = stations.filter((s) => !fuelByStation[s]);
     if (!missing.length) {
       if (weatherData) renderMapOverlay(false);
-      else renderCirrusAscOverlay();
+      else {
+        renderCirrusAscOverlay();
+        renderCorridorFuelOverlay();
+      }
       return;
     }
     fuelLoading = true;
@@ -732,7 +823,10 @@
       const res = await fetchFuelPricesBatch(missing);
       fuelByStation = { ...fuelByStation, ...res.stations };
       if (weatherData) renderMapOverlay(false);
-      else renderCirrusAscOverlay();
+      else {
+        renderCirrusAscOverlay();
+        renderCorridorFuelOverlay();
+      }
     } catch (err) {
       fuelError = err instanceof Error ? err.message : 'Unable to fetch AirNav fuel prices.';
     } finally {
@@ -769,6 +863,8 @@
     showFuelPrices = !showFuelPrices;
     if (!showFuelPrices) {
       fuelError = null;
+      selectedFuelAirport = null;
+      clearCorridorFuelOverlay();
       if (weatherData) renderMapOverlay(false);
       else renderCirrusAscOverlay();
       return;
@@ -779,7 +875,10 @@
   function handleSelectFuelType(next: FuelTypeSelection): void {
     fuelType = next;
     if (weatherData) renderMapOverlay(false);
-    else renderCirrusAscOverlay();
+    else {
+      renderCirrusAscOverlay();
+      renderCorridorFuelOverlay();
+    }
   }
 
   function handleAddAscAsStop(icao: string): void {
@@ -1649,6 +1748,16 @@
           fuelType,
         )
       : null;
+  $: corridorFuelSummary = (() => {
+    if (!showFuelPrices || !weatherData) return null;
+    const airports = computeCorridorFuelAirports();
+    const priced = airports
+      .map((a) => ({ apt: a, quote: getSelectedFuelQuote(fuelByStation[a.icao], fuelType) }))
+      .filter((x): x is { apt: CorridorFuelAirport; quote: NonNullable<ReturnType<typeof getSelectedFuelQuote>> } => Boolean(x.quote));
+    if (!priced.length) return { count: 0, cheapest: null as null | { icao: string; price: number } };
+    const best = priced.reduce((a, b) => (a.quote.priceDollars <= b.quote.priceDollars ? a : b));
+    return { count: priced.length, cheapest: { icao: best.apt.icao, price: best.quote.priceDollars } };
+  })();
 
   onMount(() => {
     store.on('level', onLevelChange);
@@ -1674,6 +1783,7 @@
     singleclick.off(config.name, onMapSingleClick);
     clearMapOverlay();
     clearCirrusAscOverlay();
+    clearCorridorFuelOverlay();
   });
 </script>
 
@@ -2666,10 +2776,63 @@
       {#if showFuelPrices}
         {#if fuelError}
           <p class="fs-note fs-warn" role="alert">{fuelError}</p>
+        {:else if corridorFuelSummary && corridorFuelSummary.count > 0}
+          <p class="fs-note">
+            {corridorFuelSummary.count} airports with {fuelType} in ±60 NM corridor{#if corridorFuelSummary.cheapest} · Lowest: <strong class="fs-mono">{corridorFuelSummary.cheapest.icao} {formatFuelPrice(corridorFuelSummary.cheapest.price)}</strong>{/if}. Click any price pin for details. Verify pump price with FBO.
+          </p>
         {:else}
           <p class="fs-note">
-            AirNav {fuelType} lowest reported prices on route, alternates &amp; corridor ASCs. Verify current pump price &amp; availability with FBO before departure.
+            AirNav {fuelType} lowest reported prices along ±60 NM corridor. Verify current pump price &amp; availability with FBO before departure.
           </p>
+        {/if}
+        {#if selectedFuelAirport}
+          {@const fSummary = fuelByStation[selectedFuelAirport.icao.toUpperCase()]}
+          <div class="fs-asc-detail">
+            <div class="fs-section-head">
+              <div class="fs-band-pills">
+                <strong class="fs-mono">{selectedFuelAirport.icao}</strong>
+                <span class="fs-note">{selectedFuelAirport.distanceFromRouteNm} NM off route</span>
+              </div>
+              <button type="button" class="fs-link-btn" on:click={() => (selectedFuelAirport = null)}>
+                Close
+              </button>
+            </div>
+            <p class="fs-metrics">{selectedFuelAirport.name}</p>
+            {#if fSummary?.avgas100ll}
+              <p class="fs-mono fs-fuel-line">
+                100LL <strong>{formatFuelPrice(fSummary.avgas100ll.priceDollars)}</strong> · {fSummary.avgas100ll.fboName}{#if fSummary.avgas100ll.serviceType} ({fSummary.avgas100ll.serviceType}){/if} · {formatFuelShortDate(fSummary.avgas100ll.date)}
+              </p>
+            {/if}
+            {#if fSummary?.jetA}
+              <p class="fs-mono fs-fuel-line">
+                Jet-A <strong>{formatFuelPrice(fSummary.jetA.priceDollars)}</strong> · {fSummary.jetA.fboName}{#if fSummary.jetA.serviceType} ({fSummary.jetA.serviceType}){/if} · {formatFuelShortDate(fSummary.jetA.date)}
+              </p>
+            {/if}
+            <div class="fs-row fs-wrap">
+              <button
+                type="button"
+                class="fs-chip fs-chip--active"
+                on:click={() => selectedFuelAirport && handleAddAscAsStop(selectedFuelAirport.icao)}
+              >
+                + Add {selectedFuelAirport.icao} as Stop
+              </button>
+              <button
+                type="button"
+                class="fs-chip"
+                on:click={() => selectedFuelAirport && handlePanToCoords(selectedFuelAirport.lat, selectedFuelAirport.lon)}
+              >
+                Center Map
+              </button>
+              <a
+                class="fs-link-btn"
+                href={fSummary?.airnavUrl ?? `https://www.airnav.com/airport/${selectedFuelAirport.icao.toUpperCase()}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                AirNav ↗
+              </a>
+            </div>
+          </div>
         {/if}
       {/if}
       <div class="fs-row fs-wrap">

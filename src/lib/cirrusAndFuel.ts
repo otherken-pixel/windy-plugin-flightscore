@@ -98,7 +98,7 @@ export async function fetchFuelPricesBatch(
 ): Promise<FuelPricesBatchResponse> {
   const clean = [...new Set(stations.map((s) => s.trim().toUpperCase()).filter(Boolean))].slice(
     0,
-    15,
+    24,
   );
   if (!clean.length) {
     return {
@@ -231,6 +231,196 @@ export function annotateAndFilterAscs(
     );
   }
   return annotated;
+}
+
+export interface CorridorFuelAirport {
+  icao: string;
+  name: string;
+  lat: number;
+  lon: number;
+  city?: string | null;
+  state?: string | null;
+  distanceFromRouteNm: number;
+  alongTrackFrac: number;
+  isRoute: boolean;
+  isAsc: boolean;
+}
+
+/** Project a point onto a route polyline and return distance (NM) and along-track fraction (0..1). */
+function projectPointOntoRoute(
+  lat: number,
+  lon: number,
+  routeCoords: readonly RouteCoordPoint[],
+): { distanceNm: number; alongTrackFrac: number } {
+  if (!routeCoords.length) return { distanceNm: Number.POSITIVE_INFINITY, alongTrackFrac: 0 };
+  if (routeCoords.length === 1) {
+    return {
+      distanceNm: haversineNm(lat, lon, routeCoords[0].lat, routeCoords[0].lon),
+      alongTrackFrac: 0,
+    };
+  }
+  const segLengths: number[] = [];
+  let totalLen = 0;
+  for (let i = 0; i < routeCoords.length - 1; i++) {
+    const len = haversineNm(
+      routeCoords[i].lat,
+      routeCoords[i].lon,
+      routeCoords[i + 1].lat,
+      routeCoords[i + 1].lon,
+    );
+    segLengths.push(len);
+    totalLen += len;
+  }
+  let bestDist = Number.POSITIVE_INFINITY;
+  let bestFrac = 0;
+  let cumLen = 0;
+  for (let i = 0; i < routeCoords.length - 1; i++) {
+    const a = routeCoords[i];
+    const b = routeCoords[i + 1];
+    const cosLat = Math.cos((((a.lat + b.lat) / 2) * Math.PI) / 180);
+    const ax = a.lon * cosLat;
+    const ay = a.lat;
+    const bx = b.lon * cosLat;
+    const by = b.lat;
+    const px = lon * cosLat;
+    const py = lat;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t =
+      lenSq > 1e-12 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
+    const projLat = a.lat + t * (b.lat - a.lat);
+    const projLon = a.lon + t * (b.lon - a.lon);
+    const d = haversineNm(lat, lon, projLat, projLon);
+    if (d < bestDist) {
+      bestDist = d;
+      bestFrac = totalLen > 0 ? (cumLen + t * segLengths[i]) / totalLen : 0;
+    }
+    cumLen += segLengths[i];
+  }
+  return { distanceNm: bestDist, alongTrackFrac: bestFrac };
+}
+
+/**
+ * Select airports strictly within `corridorNm` (default ±60 NM) of the active route for fuel pricing:
+ * - Always includes route airports + corridor Cirrus ASCs within ±60 NM
+ * - Fills remaining slots (up to `maxStations`, default 24) with corridor airports distributed
+ *   evenly along the route (buckets from departure to destination) so fuel pins cover the entire
+ *   ±60 NM corridor instead of clumping randomly.
+ */
+export function selectCorridorFuelAirports(params: {
+  routeCoords: readonly RouteCoordPoint[];
+  corridorCandidates: readonly Array<{
+    icao: string;
+    name: string;
+    lat: number;
+    lon: number;
+    city?: string | null;
+    state?: string | null;
+  }>[number][];
+  corridorAscs: readonly CirrusAscCenter[];
+  corridorNm?: number;
+  maxStations?: number;
+}): CorridorFuelAirport[] {
+  const corridorNm = params.corridorNm ?? 60;
+  const maxStations = params.maxStations ?? 24;
+  if (!params.routeCoords.length) return [];
+
+  const routeSet = new Set(params.routeCoords.map((r) => r.icao.toUpperCase()));
+  const ascSet = new Set(params.corridorAscs.map((a) => a.icao.toUpperCase()));
+  const seen = new Set<string>();
+  const required: CorridorFuelAirport[] = [];
+
+  for (const r of params.routeCoords) {
+    const code = r.icao.toUpperCase();
+    if (!/^[A-Z0-9]{3,5}$/.test(code) || seen.has(code)) continue;
+    seen.add(code);
+    const proj = projectPointOntoRoute(r.lat, r.lon, params.routeCoords);
+    required.push({
+      icao: code,
+      name: code,
+      lat: r.lat,
+      lon: r.lon,
+      distanceFromRouteNm: 0,
+      alongTrackFrac: proj.alongTrackFrac,
+      isRoute: true,
+      isAsc: ascSet.has(code),
+    });
+  }
+
+  for (const asc of params.corridorAscs) {
+    const code = asc.icao.toUpperCase();
+    if (!/^[A-Z0-9]{3,5}$/.test(code) || seen.has(code)) continue;
+    const proj = projectPointOntoRoute(asc.lat, asc.lon, params.routeCoords);
+    if (proj.distanceNm > corridorNm) continue;
+    seen.add(code);
+    required.push({
+      icao: code,
+      name: asc.name,
+      lat: asc.lat,
+      lon: asc.lon,
+      city: asc.city,
+      state: asc.state,
+      distanceFromRouteNm: Math.round(proj.distanceNm),
+      alongTrackFrac: proj.alongTrackFrac,
+      isRoute: routeSet.has(code),
+      isAsc: true,
+    });
+  }
+
+  const pool: CorridorFuelAirport[] = [];
+  for (const cand of params.corridorCandidates) {
+    const code = cand.icao.toUpperCase();
+    if (!/^[A-Z0-9]{3,5}$/.test(code) || seen.has(code)) continue;
+    const proj = projectPointOntoRoute(cand.lat, cand.lon, params.routeCoords);
+    if (proj.distanceNm > corridorNm) continue;
+    seen.add(code);
+    pool.push({
+      icao: code,
+      name: cand.name,
+      lat: cand.lat,
+      lon: cand.lon,
+      city: cand.city,
+      state: cand.state,
+      distanceFromRouteNm: Math.round(proj.distanceNm),
+      alongTrackFrac: proj.alongTrackFrac,
+      isRoute: false,
+      isAsc: false,
+    });
+  }
+
+  const remainingSlots = Math.max(0, maxStations - required.length);
+  if (remainingSlots === 0 || !pool.length) {
+    return required.slice(0, maxStations);
+  }
+
+  // Distribute corridor airports evenly across 6 along-track buckets (closest to route first per bucket)
+  const bucketCount = Math.min(6, remainingSlots);
+  const buckets: CorridorFuelAirport[][] = Array.from({ length: bucketCount }, () => []);
+  for (const item of pool) {
+    const bi = Math.min(bucketCount - 1, Math.floor(item.alongTrackFrac * bucketCount));
+    buckets[bi].push(item);
+  }
+  for (const b of buckets) {
+    b.sort((a, b2) => a.distanceFromRouteNm - b2.distanceFromRouteNm);
+  }
+
+  const picked: CorridorFuelAirport[] = [];
+  let round = 0;
+  while (picked.length < remainingSlots) {
+    let addedInRound = false;
+    for (const b of buckets) {
+      if (picked.length >= remainingSlots) break;
+      if (b[round]) {
+        picked.push(b[round]);
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    round += 1;
+  }
+
+  return [...required, ...picked].sort((a, b) => a.alongTrackFrac - b.alongTrackFrac);
 }
 
 /**

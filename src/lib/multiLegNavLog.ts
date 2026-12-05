@@ -31,11 +31,14 @@ export interface MultiLegRow {
   depLabel: string;
   arrLabel: string;
   fuelGal: number;
+  /** Cumulative fuel burned since departure or last Fuel Stop (carries across Fly-Over waypoints). */
+  tankBurnGal: number;
   reserveGal: number;
   totalRequiredGal: number;
   exceedsFuelRange: boolean;
   arrivalDaylight: DaylightStatus;
   isOvernightAfter: boolean;
+  isFlyOverAfter: boolean;
 }
 
 export interface MultiLegNavLog {
@@ -138,6 +141,7 @@ export function buildMultiLegNavLog(params: {
   usableFuelGal?: number | null;
   turnTimeMin?: number;
   overnightStops?: string[];
+  flyOverStops?: string[];
   legTailwindsKt?: Record<number, number>;
 }): MultiLegNavLog {
   const { coords, etdEpochMs } = params;
@@ -166,6 +170,7 @@ export function buildMultiLegNavLog(params: {
       ? params.usableFuelGal
       : null;
   const overnightSet = new Set((params.overnightStops ?? []).map((s) => s.toUpperCase()));
+  const flyOverSet = new Set((params.flyOverStops ?? []).map((s) => s.toUpperCase()));
   const reserveGal = Math.round(gph * 0.75 * 10) / 10;
 
   stationEtasIso[coords[0].icao] = new Date(etdEpochMs).toISOString();
@@ -173,6 +178,7 @@ export function buildMultiLegNavLog(params: {
 
   const legs: MultiLegRow[] = [];
   let cursorMs = etdEpochMs;
+  let tankBurnGal = 0;
   let totalDistanceNm = 0;
   let totalFlightMin = 0;
   let totalFuelGal = 0;
@@ -191,13 +197,16 @@ export function buildMultiLegNavLog(params: {
     const depEpochMs = cursorMs;
     const arrEpochMs = depEpochMs + eteMin * 60_000;
     const fuelGal = Math.round((eteMin / 60) * gph * 10) / 10;
-    const totalRequiredGal = Math.round((fuelGal + reserveGal) * 10) / 10;
+    tankBurnGal = Math.round((tankBurnGal + fuelGal) * 10) / 10;
+    const totalRequiredGal = Math.round((tankBurnGal + reserveGal) * 10) / 10;
     const exceedsFuelRange = usableFuel != null && totalRequiredGal > usableFuel;
     const arrivalDaylight = classifyDaylight(b.lat, b.lon, arrEpochMs);
     const isIntermediateStop = i < coords.length - 2;
-    const isOvernightAfter = isIntermediateStop && overnightSet.has(b.icao.toUpperCase());
+    const isFlyOverAfter = isIntermediateStop && flyOverSet.has(b.icao.toUpperCase());
+    const isOvernightAfter =
+      isIntermediateStop && !isFlyOverAfter && overnightSet.has(b.icao.toUpperCase());
 
-    if (arrivalDaylight === 'NIGHT') nightArrivalCount += 1;
+    if (arrivalDaylight === 'NIGHT' && !isFlyOverAfter) nightArrivalCount += 1;
     if (exceedsFuelRange) fuelWarningCount += 1;
 
     totalDistanceNm += distanceNm;
@@ -227,17 +236,24 @@ export function buildMultiLegNavLog(params: {
       depLabel: formatShortUtcStamp(depEpochMs),
       arrLabel: formatShortUtcStamp(arrEpochMs),
       fuelGal,
+      tankBurnGal,
       reserveGal,
       totalRequiredGal,
       exceedsFuelRange,
       arrivalDaylight,
       isOvernightAfter,
+      isFlyOverAfter,
     });
 
     if (isIntermediateStop) {
-      cursorMs = isOvernightAfter
-        ? nextMorningDepartureMs(arrEpochMs, etdEpochMs)
-        : arrEpochMs + turnMin * 60_000;
+      if (isFlyOverAfter) {
+        cursorMs = arrEpochMs; // 0-min turnaround; keep accumulating tankBurnGal
+      } else {
+        tankBurnGal = 0; // refueled at this fuel stop
+        cursorMs = isOvernightAfter
+          ? nextMorningDepartureMs(arrEpochMs, etdEpochMs)
+          : arrEpochMs + turnMin * 60_000;
+      }
     } else {
       cursorMs = arrEpochMs;
     }

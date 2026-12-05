@@ -129,15 +129,38 @@ const WINDY_PRESSURE_LEVELS_FT: ReadonlyArray<{ code: string; altFt: number }> =
   { code: '200h', altFt: 39000 },
 ];
 
-/**
- * Extract wind samples for the given cruise altitude ladder from Windy's client-side
- * meteogram/point forecast, linearly interpolating U/V components between pressure levels.
- */
-export function extractWindyPointWinds(
+function interpolateUvAtAltitude(
+  availableLevels: ReadonlyArray<{ altFt: number; u: number; v: number }>,
+  altFt: number,
+): { u: number; v: number } {
+  if (altFt <= availableLevels[0].altFt) {
+    return { u: availableLevels[0].u, v: availableLevels[0].v };
+  }
+  const last = availableLevels[availableLevels.length - 1];
+  if (altFt >= last.altFt) {
+    return { u: last.u, v: last.v };
+  }
+  let lo = availableLevels[0];
+  let hi = last;
+  for (let i = 0; i < availableLevels.length - 1; i++) {
+    if (availableLevels[i].altFt <= altFt && availableLevels[i + 1].altFt >= altFt) {
+      lo = availableLevels[i];
+      hi = availableLevels[i + 1];
+      break;
+    }
+  }
+  const span = Math.max(1, hi.altFt - lo.altFt);
+  const frac = (altFt - lo.altFt) / span;
+  return {
+    u: lo.u + (hi.u - lo.u) * frac,
+    v: lo.v + (hi.v - lo.v) * frac,
+  };
+}
+
+function extractAvailableUvLevels(
   forecastData: unknown,
   targetEpochMs: number,
-  candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
-): WindVectorSample[] {
+): Array<{ altFt: number; u: number; v: number }> {
   const unwrapped = unwrapWindyForecastData(forecastData);
   if (!unwrapped) return [];
   const { data, timestampsMs } = unwrapped;
@@ -153,39 +176,68 @@ export function extractWindyPointWinds(
     if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
     availableLevels.push({ altFt: lvl.altFt, u, v });
   }
+  return availableLevels;
+}
+
+/**
+ * Extract wind samples for the given cruise altitude ladder from Windy's client-side
+ * meteogram/point forecast, linearly interpolating U/V components between pressure levels.
+ */
+export function extractWindyPointWinds(
+  forecastData: unknown,
+  targetEpochMs: number,
+  candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
+): WindVectorSample[] {
+  const availableLevels = extractAvailableUvLevels(forecastData, targetEpochMs);
   if (!availableLevels.length) return [];
 
   const samples: WindVectorSample[] = [];
   for (const altFt of candidateAltitudes) {
     const lvlCode = altitudeFtToWindyLevel(altFt).code;
-    let u: number;
-    let v: number;
-
-    if (altFt <= availableLevels[0].altFt) {
-      u = availableLevels[0].u;
-      v = availableLevels[0].v;
-    } else if (altFt >= availableLevels[availableLevels.length - 1].altFt) {
-      const last = availableLevels[availableLevels.length - 1];
-      u = last.u;
-      v = last.v;
-    } else {
-      let lo = availableLevels[0];
-      let hi = availableLevels[availableLevels.length - 1];
-      for (let i = 0; i < availableLevels.length - 1; i++) {
-        if (availableLevels[i].altFt <= altFt && availableLevels[i + 1].altFt >= altFt) {
-          lo = availableLevels[i];
-          hi = availableLevels[i + 1];
-          break;
-        }
-      }
-      const span = Math.max(1, hi.altFt - lo.altFt);
-      const frac = (altFt - lo.altFt) / span;
-      u = lo.u + (hi.u - lo.u) * frac;
-      v = lo.v + (hi.v - lo.v) * frac;
-    }
-
+    const { u, v } = interpolateUvAtAltitude(availableLevels, altFt);
     const { dirDeg, speedKt } = uvToWindDirSpeedKt(u, v);
     samples.push({ altitudeFt: altFt, levelCode: lvlCode, windDirDeg: dirDeg, windSpeedKt: speedKt });
   }
   return samples;
+}
+
+/**
+ * Average U/V wind vectors across multiple sampled points along a route (each evaluated at its
+ * own progressive enroute time) for every candidate cruise altitude.
+ */
+export function extractRouteAveragedWinds(
+  pointForecasts: ReadonlyArray<{ forecastData: unknown; targetEpochMs: number }>,
+  candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
+): WindVectorSample[] {
+  const perPointLevels = pointForecasts
+    .map((p) => extractAvailableUvLevels(p.forecastData, p.targetEpochMs))
+    .filter((lvls) => lvls.length > 0);
+  if (!perPointLevels.length) return [];
+
+  const samples: WindVectorSample[] = [];
+  for (const altFt of candidateAltitudes) {
+    let sumU = 0;
+    let sumV = 0;
+    for (const lvls of perPointLevels) {
+      const { u, v } = interpolateUvAtAltitude(lvls, altFt);
+      sumU += u;
+      sumV += v;
+    }
+    const avgU = sumU / perPointLevels.length;
+    const avgV = sumV / perPointLevels.length;
+    const { dirDeg, speedKt } = uvToWindDirSpeedKt(avgU, avgV);
+    samples.push({
+      altitudeFt: altFt,
+      levelCode: altitudeFtToWindyLevel(altFt).code,
+      windDirDeg: dirDeg,
+      windSpeedKt: speedKt,
+    });
+  }
+  return samples;
+}
+
+/** Compute tailwind (+)/headwind (-) in kt for a single wind sample along `trueCourseDeg`. */
+export function computeTailwindKt(windDirDeg: number, windSpeedKt: number, trueCourseDeg: number): number {
+  const diffRad = ((windDirDeg - trueCourseDeg) * Math.PI) / 180;
+  return Math.round(-windSpeedKt * Math.cos(diffRad));
 }

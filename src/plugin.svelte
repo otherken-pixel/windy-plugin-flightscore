@@ -8,8 +8,9 @@
   import config from './pluginConfig';
   import {
     computeAltitudeOptions,
+    computeTailwindKt,
     computeTrueCourseDeg,
-    extractWindyPointWinds,
+    extractRouteAveragedWinds,
     type AltitudeOptionRow,
   } from './lib/altitudeOptimizer';
   import {
@@ -143,6 +144,7 @@
   let usableFuelGal = 60;
   let turnTimeMin = 45;
   let overnightStops: string[] = [];
+  let flyOverStops: string[] = [];
   let focusedLegIndex: number | null = null;
   let navLog: MultiLegNavLog | null = null;
   let legTailwindsKt: Record<number, number> = {};
@@ -618,21 +620,30 @@
       const evalRow = assessment.stations.find((e) => e.icao === st.icao);
       const cat = evalRow?.flightCategory ?? 'UNAVAILABLE';
       const color = CAT_COLOR[cat] ?? CAT_COLOR.UNAVAILABLE;
-      const fuelQuote = showFuelPrices
-        ? getSelectedFuelQuote(fuelByStation[st.icao.toUpperCase()], fuelType)
-        : null;
+      const isFlyOver = flyOverStops.includes(st.icao.toUpperCase());
+      const fuelQuote =
+        showFuelPrices && !isFlyOver
+          ? getSelectedFuelQuote(fuelByStation[st.icao.toUpperCase()], fuelType)
+          : null;
       const isCheapest = Boolean(fuelQuote && routeCheapest === st.icao.toUpperCase());
       const priceSpan = fuelQuote
         ? `<span style="color:${isCheapest ? '#8ED48F' : '#EEEAE2'};font-weight:700;margin-left:3px;padding-left:4px;border-left:1px solid rgba(255,255,255,0.18);">${formatFuelPrice(fuelQuote.priceDollars)}</span>`
         : '';
 
       if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
-        const icon = L.divIcon({
-          className: 'fs-map-pin-wrap',
-          html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(18,20,22,0.94);border:1.5px solid ${color};color:#EEEAE2;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}${priceSpan}</div>`,
-          iconSize: [fuelQuote ? 106 : 64, 22],
-          iconAnchor: [fuelQuote ? 53 : 32, 11],
-        });
+        const icon = isFlyOver
+          ? L.divIcon({
+              className: 'fs-map-pin-wrap',
+              html: `<div style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;background:rgba(18,20,22,0.88);border:1px dashed #9BBDEC;color:#B7B3A8;font:700 10px/1.2 system-ui,sans-serif;white-space:nowrap;"><span>◇</span>${st.icao}</div>`,
+              iconSize: [64, 18],
+              iconAnchor: [32, 9],
+            })
+          : L.divIcon({
+              className: 'fs-map-pin-wrap',
+              html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(18,20,22,0.94);border:1.5px solid ${color};color:#EEEAE2;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}${priceSpan}</div>`,
+              iconSize: [fuelQuote ? 106 : 64, 22],
+              iconAnchor: [fuelQuote ? 53 : 32, 11],
+            });
         const marker = L.marker([st.airport.lat, st.airport.lon], { icon });
         marker.addTo(map);
         routeLayers.push(marker);
@@ -949,6 +960,7 @@
           usableFuelGal,
           turnTimeMin,
           overnightStops,
+          flyOverStops,
           legTailwindsKt,
         });
         assessment = evaluateRoutePreview(
@@ -1001,9 +1013,17 @@
     const { points, totalDistNm: sampledTotalNm, stationTicks } = sampleRoutePoints(profileCoords, 6);
     if (!points.length) return;
 
+    const estFlightMs =
+      activeLeg
+        ? Math.max(15 * 60_000, activeLeg.arrEpochMs - activeLeg.depEpochMs)
+        : Math.max(15 * 60_000, (sampledTotalNm / Math.max(55, tasKt)) * 3_600_000);
+    const baseStartMs = activeLeg ? activeLeg.depEpochMs : targetMs;
+
     try {
       const results = await Promise.all(
         points.map(async (pt) => {
+          const frac = sampledTotalNm > 0 ? pt.distNm / sampledTotalNm : 0;
+          const ptTargetMs = Math.round(baseStartMs + frac * estFlightMs);
           const [fcst, elevRaw] = await Promise.all([
             getMeteogramForecastData(product, { lat: pt.lat, lon: pt.lon })
               .catch(() => null)
@@ -1023,9 +1043,10 @@
                 ? elevRaw.data
                 : 0;
           const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
-          const col = parseWindyProfileColumn(fcst, profileTargetMs, terrainFt);
+          const col = parseWindyProfileColumn(fcst, ptTargetMs, terrainFt);
           return {
             fcst,
+            ptTargetMs,
             sample: {
               distNm: pt.distNm,
               lat: pt.lat,
@@ -1040,7 +1061,6 @@
       );
 
       const samples = results.map((r) => r.sample);
-      const midForecast = results[Math.floor(results.length / 2)]?.fcst;
       const courseDeg = computeTrueCourseDeg(
         profileCoords[0].lat,
         profileCoords[0].lon,
@@ -1052,25 +1072,44 @@
       const magCourse = trueToMagneticCourseDeg(courseDeg, midLat, midLon);
       activeMagCourseDeg = magCourse;
       const faaLadder = buildFaaCruiseLadder(flightRules, magCourse);
+      const ladderWithCruise = faaLadder.includes(cruiseAltFt)
+        ? faaLadder
+        : [...faaLadder, cruiseAltFt].sort((a, b) => a - b);
 
-      const windSamples = extractWindyPointWinds(midForecast, profileTargetMs, faaLadder);
+      const routePointForecasts = results.map((r) => ({
+        forecastData: r.fcst,
+        targetEpochMs: r.ptTargetMs,
+      }));
+      const allWindSamples = extractRouteAveragedWinds(routePointForecasts, ladderWithCruise);
+      const ladderWindSamples = allWindSamples.filter((s) => faaLadder.includes(s.altitudeFt));
       altitudeOptions = computeAltitudeOptions({
-        samples: windSamples,
+        samples: ladderWindSamples.length ? ladderWindSamples : allWindSamples,
         trueCourseDeg: courseDeg,
         routeDistNm: sampledTotalNm || 50,
         tasKt,
         gph,
       });
 
-      // Apply wind-adjusted tailwind to the focused leg (or all legs when viewing full route)
-      const cruiseRow = altitudeOptions.find((a) => a.altitudeFt === cruiseAltFt) ?? altitudeOptions[0];
-      if (cruiseRow && navLog && navLog.legs.length > 0) {
-        const nextTw = { ...legTailwindsKt };
+      // Always recompute wind-adjusted groundspeed at exact `cruiseAltFt` (never lock stale winds
+      // across ETD/altitude changes and never fall back to 3,000 ft surface winds).
+      const exactCruiseWind =
+        allWindSamples.find((s) => s.altitudeFt === cruiseAltFt) ??
+        allWindSamples[Math.floor(allWindSamples.length / 2)];
+      if (exactCruiseWind && navLog && navLog.legs.length > 0) {
+        const nextTw: Record<number, number> = activeLeg ? { ...legTailwindsKt } : {};
         if (activeLeg) {
-          nextTw[activeLeg.index] = cruiseRow.tailwindKt;
+          nextTw[activeLeg.index] = computeTailwindKt(
+            exactCruiseWind.windDirDeg,
+            exactCruiseWind.windSpeedKt,
+            activeLeg.trueCourseDeg,
+          );
         } else {
           for (const leg of navLog.legs) {
-            if (nextTw[leg.index] == null) nextTw[leg.index] = cruiseRow.tailwindKt;
+            nextTw[leg.index] = computeTailwindKt(
+              exactCruiseWind.windDirDeg,
+              exactCruiseWind.windSpeedKt,
+              leg.trueCourseDeg,
+            );
           }
         }
         legTailwindsKt = nextTw;
@@ -1082,6 +1121,7 @@
           usableFuelGal,
           turnTimeMin,
           overnightStops,
+          flyOverStops,
           legTailwindsKt,
         });
       }
@@ -1174,6 +1214,7 @@
       usableFuelGal,
       turnTimeMin,
       overnightStops,
+      flyOverStops,
       legTailwindsKt,
     });
     assessment = evaluateRoutePreview(
@@ -1329,6 +1370,18 @@
       overnightStops = overnightStops.filter((s) => s !== code);
     } else {
       overnightStops = [...overnightStops, code];
+      flyOverStops = flyOverStops.filter((s) => s !== code);
+    }
+    recomputeAssessment(false);
+  }
+
+  function handleToggleFlyOver(icao: string): void {
+    const code = icao.toUpperCase();
+    if (flyOverStops.includes(code)) {
+      flyOverStops = flyOverStops.filter((s) => s !== code);
+    } else {
+      flyOverStops = [...flyOverStops, code];
+      overnightStops = overnightStops.filter((s) => s !== code);
     }
     recomputeAssessment(false);
   }
@@ -2313,22 +2366,24 @@
               <div class="fs-navlog-top">
                 <strong class="fs-mono">{leg.from}→{leg.to}</strong>
                 <span class="fs-mono fs-note">
-                  {leg.distanceNm} NM · {leg.groundspeedKt}kt · {Math.floor(leg.eteMin / 60)}h{String(leg.eteMin % 60).padStart(2, '0')}m
+                  {leg.distanceNm} NM · {leg.groundspeedKt}kt GS ({leg.tailwindKt >= 0 ? `+${leg.tailwindKt}` : leg.tailwindKt}kt) · {Math.floor(leg.eteMin / 60)}h{String(leg.eteMin % 60).padStart(2, '0')}m
                 </span>
               </div>
               <div class="fs-navlog-meta">
                 <span class="fs-mono fs-note">
-                  ETA {leg.arrLabel}
-                  {#if leg.arrivalDaylight === 'NIGHT'}
-                    <span class="fs-warn"> · 🌙 Night</span>
-                  {:else if leg.arrivalDaylight === 'TWILIGHT'}
-                    <span class="fs-warn"> · 🌅 Twilight</span>
-                  {:else}
-                    <span> · ☀ Day</span>
+                  {leg.isFlyOverAfter ? 'Pass' : 'ETA'} {leg.arrLabel}
+                  {#if !leg.isFlyOverAfter}
+                    {#if leg.arrivalDaylight === 'NIGHT'}
+                      <span class="fs-warn"> · 🌙 Night</span>
+                    {:else if leg.arrivalDaylight === 'TWILIGHT'}
+                      <span class="fs-warn"> · 🌅 Twilight</span>
+                    {:else}
+                      <span> · ☀ Day</span>
+                    {/if}
                   {/if}
                 </span>
                 <span class="fs-mono fs-note" class:fs-warn={leg.exceedsFuelRange}>
-                  {leg.fuelGal}g{#if leg.exceedsFuelRange} ⚠ (+{leg.reserveGal}g res &gt; {usableFuelGal}g){/if}
+                  {leg.fuelGal}g{#if leg.tankBurnGal > leg.fuelGal} ({leg.tankBurnGal}g tank){/if}{#if leg.exceedsFuelRange} ⚠ (+{leg.reserveGal}g res &gt; {usableFuelGal}g){/if}
                 </span>
               </div>
               {#if leg.index < navLog.legs.length - 1}
@@ -2336,11 +2391,21 @@
                   <button
                     type="button"
                     class="fs-chip"
-                    class:fs-chip--active={leg.isOvernightAfter}
-                    on:click={() => handleToggleOvernight(leg.to)}
+                    class:fs-chip--active={leg.isFlyOverAfter}
+                    on:click={() => handleToggleFlyOver(leg.to)}
                   >
-                    {leg.isOvernightAfter ? `🌙 Overnight @ ${leg.to}` : `+ Overnight @ ${leg.to}`}
+                    {leg.isFlyOverAfter ? `◇ Fly-Over @ ${leg.to} (0m)` : `⛽ Fuel Stop @ ${leg.to}`}
                   </button>
+                  {#if !leg.isFlyOverAfter}
+                    <button
+                      type="button"
+                      class="fs-chip"
+                      class:fs-chip--active={leg.isOvernightAfter}
+                      on:click={() => handleToggleOvernight(leg.to)}
+                    >
+                      {leg.isOvernightAfter ? `🌙 Overnight @ ${leg.to}` : `+ Overnight @ ${leg.to}`}
+                    </button>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -2635,7 +2700,7 @@
             >
               <span class="fs-mono fs-alt-ft">{formatFlightLevelOrFt(row.altitudeFt)}</span>
               <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
-                {row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt}kt
+                {row.groundspeedKt}kt ({row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt})
               </span>
               <span class="fs-mono">
                 {Math.floor(row.eteMinutes / 60)}h{String(row.eteMinutes % 60).padStart(2, '0')}m{#if row.isFastest}★{/if}

@@ -1031,6 +1031,7 @@
     const etdIso = currentEtdIso();
     const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
     const product = resolvePointForecastModel(windyProduct);
+    const startRouteSeq = routeTracker.currentSeq();
     const windReq = windTracker.begin({
       routeKey: coords.map((c) => c.icao).join('>'),
       etdIso: etdIso ?? '',
@@ -1052,7 +1053,9 @@
           return fcst ? ([c.icao, { product, forecastData: fcst }] as const) : null;
         }),
       );
-      if (!windTracker.isCurrent(windReq.seq, windReq.key)) return;
+      if (!windTracker.isCurrent(windReq.seq, windReq.key) || routeTracker.currentSeq() !== startRouteSeq) {
+        return;
+      }
       const nextModelMap: Record<string, StationModelForecastInput> = {};
       for (const entry of stationEntries) {
         if (entry) nextModelMap[entry[0]] = entry[1];
@@ -1301,6 +1304,11 @@
           }),
         )
       ).filter((s): s is ModelSnapshot => s !== null);
+      // Re-check active route & wind request after final model comparison fetch so a late
+      // response can NEVER restore a previous route's model agreement or vertical profile.
+      if (!windTracker.isCurrent(windReq.seq, windReq.key) || routeTracker.currentSeq() !== startRouteSeq) {
+        return;
+      }
       modelAgreement = compareModelSnapshots(modelSnaps);
 
       const minFrz = samples.reduce<number | null>(
@@ -1345,7 +1353,7 @@
         stationTicks,
       };
     } catch {
-      if (windTracker.isCurrent(windReq.seq, windReq.key)) {
+      if (windTracker.isCurrent(windReq.seq, windReq.key) && routeTracker.currentSeq() === startRouteSeq) {
         verticalProfile = null;
         altitudeOptions = [];
         legWinds = buildInvalidatedLegWinds(Math.max(0, coords.length - 1), 'unavailable');
@@ -2437,8 +2445,10 @@
     {/if}
     {#if missingRouteStations.length}
       <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
-    {:else if navLog?.hasNoWindEstimate}
+    {:else if navLog && navLog.windUnavailableCount > 0}
       <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
+    {:else if navLog?.hasNoWindEstimate}
+      <p class="fs-note">Loading upper winds…</p>
     {/if}
   </div>
 
@@ -2865,7 +2875,13 @@
     <div class="fs-card">
       <div class="fs-section-head">
         <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('navlog')}>
-          {openSections.navlog ? '▾' : '▸'} Multi-Leg NavLog · {navLog.legs.length} legs · {Math.floor(navLog.totalFlightMin / 60)}h{String(navLog.totalFlightMin % 60).padStart(2, '0')}m · {navLog.totalFuelGal}g
+          {#if navLog.windAdjustedTotalsAvailable && navLog.windAdjustedFlightMin != null && navLog.windAdjustedFuelGal != null}
+            {openSections.navlog ? '▾' : '▸'} Multi-Leg NavLog · {navLog.legs.length} legs · {Math.floor(navLog.windAdjustedFlightMin / 60)}h{String(navLog.windAdjustedFlightMin % 60).padStart(2, '0')}m · {navLog.windAdjustedFuelGal}g
+          {:else if navLog.windUnavailableCount === 0}
+            {openSections.navlog ? '▾' : '▸'} Multi-Leg NavLog · {navLog.legs.length} legs · Loading winds…
+          {:else}
+            {openSections.navlog ? '▾' : '▸'} Multi-Leg NavLog · {navLog.legs.length} legs · Totals withheld (Still-air est.: {Math.floor(navLog.stillAirFlightMin / 60)}h{String(navLog.stillAirFlightMin % 60).padStart(2, '0')}m · {navLog.stillAirFuelGal}g)
+          {/if}
         </button>
       </div>
       {#if openSections.navlog}

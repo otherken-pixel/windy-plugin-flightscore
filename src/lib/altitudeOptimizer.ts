@@ -133,32 +133,41 @@ const WINDY_PRESSURE_LEVELS_FT: ReadonlyArray<{ code: string; altFt: number }> =
   { code: '200h', altFt: 39000 },
 ];
 
+/**
+ * Interpolate U/V wind components at `altFt` ONLY when an available pressure level matches
+ * `altFt` exactly OR two available levels strictly bracket `altFt` (`lo.altFt <= altFt <= hi.altFt`).
+ *
+ * Returns `null` when `altFt` lies outside the available altitude range (e.g. a surface-only
+ * forecast queried at 10,000 ft) so surface winds are NEVER extrapolated to cruise altitude.
+ */
 function interpolateUvAtAltitude(
   availableLevels: ReadonlyArray<{ altFt: number; u: number; v: number }>,
   altFt: number,
-): { u: number; v: number } {
-  if (altFt <= availableLevels[0].altFt) {
-    return { u: availableLevels[0].u, v: availableLevels[0].v };
-  }
+): { u: number; v: number } | null {
+  if (!availableLevels.length) return null;
+  const first = availableLevels[0];
   const last = availableLevels[availableLevels.length - 1];
-  if (altFt >= last.altFt) {
-    return { u: last.u, v: last.v };
+  if (altFt < first.altFt || altFt > last.altFt) {
+    return null;
   }
-  let lo = availableLevels[0];
-  let hi = last;
-  for (let i = 0; i < availableLevels.length - 1; i++) {
-    if (availableLevels[i].altFt <= altFt && availableLevels[i + 1].altFt >= altFt) {
-      lo = availableLevels[i];
-      hi = availableLevels[i + 1];
-      break;
+  for (const lvl of availableLevels) {
+    if (lvl.altFt === altFt) {
+      return { u: lvl.u, v: lvl.v };
     }
   }
-  const span = Math.max(1, hi.altFt - lo.altFt);
-  const frac = (altFt - lo.altFt) / span;
-  return {
-    u: lo.u + (hi.u - lo.u) * frac,
-    v: lo.v + (hi.v - lo.v) * frac,
-  };
+  for (let i = 0; i < availableLevels.length - 1; i++) {
+    const lo = availableLevels[i];
+    const hi = availableLevels[i + 1];
+    if (lo.altFt <= altFt && hi.altFt >= altFt) {
+      const span = Math.max(1, hi.altFt - lo.altFt);
+      const frac = (altFt - lo.altFt) / span;
+      return {
+        u: lo.u + (hi.u - lo.u) * frac,
+        v: lo.v + (hi.v - lo.v) * frac,
+      };
+    }
+  }
+  return null;
 }
 
 function extractAvailableUvLevels(
@@ -199,9 +208,10 @@ export function extractWindyPointWinds(
 
   const samples: WindVectorSample[] = [];
   for (const altFt of candidateAltitudes) {
+    const uv = interpolateUvAtAltitude(availableLevels, altFt);
+    if (!uv) continue;
     const lvlCode = altitudeFtToWindyLevel(altFt).code;
-    const { u, v } = interpolateUvAtAltitude(availableLevels, altFt);
-    const { dirDeg, speedKt } = uvToWindDirSpeedKt(u, v);
+    const { dirDeg, speedKt } = uvToWindDirSpeedKt(uv.u, uv.v);
     samples.push({ altitudeFt: altFt, levelCode: lvlCode, windDirDeg: dirDeg, windSpeedKt: speedKt });
   }
   return samples;
@@ -233,45 +243,60 @@ export function extractRouteAveragedWindsWithCoverage(
     return { samples: [], validPoints: 0, totalPoints: 0, status: 'unavailable', notice: null };
   }
 
-  const perPointLevels = pointForecasts
-    .map((p) => extractAvailableUvLevels(p.forecastData, p.targetEpochMs))
-    .filter((lvls) => lvls.length > 0);
-  const validPoints = perPointLevels.length;
+  const perPointLevels = pointForecasts.map((p) =>
+    extractAvailableUvLevels(p.forecastData, p.targetEpochMs),
+  );
 
-  if (validPoints === 0) {
-    return { samples: [], validPoints: 0, totalPoints, status: 'unavailable', notice: null };
-  }
-
-  if (validPoints < totalPoints) {
-    return {
-      samples: [],
-      validPoints,
-      totalPoints,
-      status: 'partial',
-      notice: `Partial wind coverage · ${validPoints} of ${totalPoints} points`,
-    };
-  }
-
+  // Evaluate altitude-bracketed wind availability across all route points.
   const samples: WindVectorSample[] = [];
+  let maxValidAcrossAlts = 0;
+  let minPartialValid = totalPoints;
+  let hasPartialAltitude = false;
+
   for (const altFt of candidateAltitudes) {
     let sumU = 0;
     let sumV = 0;
+    let validAtAlt = 0;
     for (const lvls of perPointLevels) {
-      const { u, v } = interpolateUvAtAltitude(lvls, altFt);
-      sumU += u;
-      sumV += v;
+      const uv = interpolateUvAtAltitude(lvls, altFt);
+      if (uv) {
+        sumU += uv.u;
+        sumV += uv.v;
+        validAtAlt += 1;
+      }
     }
-    const avgU = sumU / perPointLevels.length;
-    const avgV = sumV / perPointLevels.length;
-    const { dirDeg, speedKt } = uvToWindDirSpeedKt(avgU, avgV);
-    samples.push({
-      altitudeFt: altFt,
-      levelCode: altitudeFtToWindyLevel(altFt).code,
-      windDirDeg: dirDeg,
-      windSpeedKt: speedKt,
-    });
+    if (validAtAlt > maxValidAcrossAlts) maxValidAcrossAlts = validAtAlt;
+    if (validAtAlt === totalPoints) {
+      const avgU = sumU / totalPoints;
+      const avgV = sumV / totalPoints;
+      const { dirDeg, speedKt } = uvToWindDirSpeedKt(avgU, avgV);
+      samples.push({
+        altitudeFt: altFt,
+        levelCode: altitudeFtToWindyLevel(altFt).code,
+        windDirDeg: dirDeg,
+        windSpeedKt: speedKt,
+      });
+    } else if (validAtAlt > 0) {
+      hasPartialAltitude = true;
+      if (validAtAlt < minPartialValid) minPartialValid = validAtAlt;
+    }
   }
-  return { samples, validPoints, totalPoints, status: 'complete', notice: null };
+
+  if (maxValidAcrossAlts === 0) {
+    return { samples: [], validPoints: 0, totalPoints, status: 'unavailable', notice: null };
+  }
+
+  if (hasPartialAltitude) {
+    return {
+      samples: [],
+      validPoints: minPartialValid,
+      totalPoints,
+      status: 'partial',
+      notice: `Partial wind coverage · ${minPartialValid} of ${totalPoints} points`,
+    };
+  }
+
+  return { samples, validPoints: totalPoints, totalPoints, status: 'complete', notice: null };
 }
 
 /**

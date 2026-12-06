@@ -65,6 +65,17 @@ export interface MultiLegNavLog {
   totalFlightMin: number;
   totalElapsedMin: number;
   totalFuelGal: number;
+  /** True ONLY when every leg has valid wind coverage; false when any leg is loading/unavailable. */
+  windAdjustedTotalsAvailable: boolean;
+  /** Wind-adjusted route flight time, or `null` when any leg lacks valid winds (withheld). */
+  windAdjustedFlightMin: number | null;
+  /** Wind-adjusted route fuel burn, or `null` when any leg lacks valid winds (withheld). */
+  windAdjustedFuelGal: number | null;
+  /** Pure still-air planning flight time across all legs (never mixed with wind-adjusted legs). */
+  stillAirFlightMin: number;
+  /** Pure still-air planning fuel burn across all legs (never mixed with wind-adjusted legs). */
+  stillAirFuelGal: number;
+  validWindLegCount: number;
   nightArrivalCount: number;
   fuelWarningCount: number;
   unconfirmedStopCount: number;
@@ -178,6 +189,12 @@ export function buildMultiLegNavLog(params: {
       totalFlightMin: 0,
       totalElapsedMin: 0,
       totalFuelGal: 0,
+      windAdjustedTotalsAvailable: false,
+      windAdjustedFlightMin: null,
+      windAdjustedFuelGal: null,
+      stillAirFlightMin: 0,
+      stillAirFuelGal: 0,
+      validWindLegCount: 0,
       nightArrivalCount: 0,
       fuelWarningCount: 0,
       unconfirmedStopCount: 0,
@@ -219,6 +236,9 @@ export function buildMultiLegNavLog(params: {
   let totalDistanceNm = 0;
   let totalFlightMin = 0;
   let totalFuelGal = 0;
+  let stillAirFlightMin = 0;
+  let stillAirFuelGal = 0;
+  let validWindLegCount = 0;
   let nightArrivalCount = 0;
   let fuelWarningCount = 0;
   let unconfirmedStopCount = 0;
@@ -253,6 +273,7 @@ export function buildMultiLegNavLog(params: {
     }
 
     const isNoWindEstimate = windStatus !== 'valid';
+    if (windStatus === 'valid') validWindLegCount += 1;
     if (windStatus === 'unavailable') windUnavailableCount += 1;
     if (isNoWindEstimate) {
       hasNoWindEstimate = true;
@@ -262,6 +283,10 @@ export function buildMultiLegNavLog(params: {
     const effectiveTw = tailwindKt ?? 0;
     const groundspeedKt = Math.max(40, tas + effectiveTw);
     const eteMin = Math.max(5, Math.round((distanceNm / groundspeedKt) * 60));
+    const stillAirLegMin = Math.max(5, Math.round((distanceNm / tas) * 60));
+    const stillAirLegGal = Math.round((stillAirLegMin / 60) * gph * 10) / 10;
+    stillAirFlightMin += stillAirLegMin;
+    stillAirFuelGal += stillAirLegGal;
 
     const depEpochMs = cursorMs;
     const arrEpochMs = depEpochMs + eteMin * 60_000;
@@ -375,6 +400,10 @@ export function buildMultiLegNavLog(params: {
     }
   }
 
+  const roundedTotalFuelGal = Math.round(totalFuelGal * 10) / 10;
+  const roundedStillAirFuelGal = Math.round(stillAirFuelGal * 10) / 10;
+  const windAdjustedTotalsAvailable = legs.length > 0 && !hasNoWindEstimate;
+
   return {
     legs,
     stationEtasIso,
@@ -382,7 +411,13 @@ export function buildMultiLegNavLog(params: {
     totalDistanceNm,
     totalFlightMin,
     totalElapsedMin: Math.max(0, Math.round((cursorMs - etdEpochMs) / 60_000)),
-    totalFuelGal: Math.round(totalFuelGal * 10) / 10,
+    totalFuelGal: roundedTotalFuelGal,
+    windAdjustedTotalsAvailable,
+    windAdjustedFlightMin: windAdjustedTotalsAvailable ? totalFlightMin : null,
+    windAdjustedFuelGal: windAdjustedTotalsAvailable ? roundedTotalFuelGal : null,
+    stillAirFlightMin,
+    stillAirFuelGal: roundedStillAirFuelGal,
+    validWindLegCount,
     nightArrivalCount,
     fuelWarningCount,
     unconfirmedStopCount,

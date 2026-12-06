@@ -8,20 +8,33 @@
 
 import { computeTrueCourseDeg } from './altitudeOptimizer';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
+import {
+  isExplicitFuelResetStop,
+  type RouteStopEntry,
+  type StopType,
+} from './routeStops';
+import type { LegWindState, LegWindStatus } from './windState';
 
 export type DaylightStatus = 'DAY' | 'TWILIGHT' | 'NIGHT';
+export type FuelAdequacyStatus = 'adequate' | 'warning' | 'unverified';
 
 export interface MultiLegRow {
   index: number;
   from: string;
   to: string;
+  /** Stable waypoint identity for intermediate stops (`null` for final destination). */
+  toStopId: string | null;
   fromLat: number;
   fromLon: number;
   toLat: number;
   toLon: number;
   distanceNm: number;
   trueCourseDeg: number;
-  tailwindKt: number;
+  windStatus: LegWindStatus;
+  /** True when groundspeed/ETA/fuel burn are computed without valid wind data. */
+  isNoWindEstimate: boolean;
+  /** Validated tailwind (+)/headwind (-) in kt when `windStatus === 'valid'`; `null` otherwise. */
+  tailwindKt: number | null;
   groundspeedKt: number;
   eteMin: number;
   depEpochMs: number;
@@ -31,12 +44,15 @@ export interface MultiLegRow {
   depLabel: string;
   arrLabel: string;
   fuelGal: number;
-  /** Cumulative fuel burned since departure or last Fuel Stop (carries across Fly-Over waypoints). */
+  /** Cumulative fuel burned since departure or last explicit Fuel Stop (carries across Fly-Over & unconfirmed stops). */
   tankBurnGal: number;
   reserveGal: number;
   totalRequiredGal: number;
   exceedsFuelRange: boolean;
+  fuelAdequacyStatus: FuelAdequacyStatus;
   arrivalDaylight: DaylightStatus;
+  stopTypeAfter: StopType | null;
+  needsStopTypeConfirmation: boolean;
   isOvernightAfter: boolean;
   isFlyOverAfter: boolean;
 }
@@ -51,6 +67,9 @@ export interface MultiLegNavLog {
   totalFuelGal: number;
   nightArrivalCount: number;
   fuelWarningCount: number;
+  unconfirmedStopCount: number;
+  windUnavailableCount: number;
+  hasNoWindEstimate: boolean;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -140,8 +159,10 @@ export function buildMultiLegNavLog(params: {
   gph: number;
   usableFuelGal?: number | null;
   turnTimeMin?: number;
+  stopEntries?: readonly RouteStopEntry[];
   overnightStops?: string[];
   flyOverStops?: string[];
+  legWinds?: Readonly<Record<number, LegWindState>>;
   legTailwindsKt?: Record<number, number>;
 }): MultiLegNavLog {
   const { coords, etdEpochMs } = params;
@@ -159,6 +180,9 @@ export function buildMultiLegNavLog(params: {
       totalFuelGal: 0,
       nightArrivalCount: 0,
       fuelWarningCount: 0,
+      unconfirmedStopCount: 0,
+      windUnavailableCount: 0,
+      hasNoWindEstimate: false,
     };
   }
 
@@ -173,25 +197,70 @@ export function buildMultiLegNavLog(params: {
   const flyOverSet = new Set((params.flyOverStops ?? []).map((s) => s.toUpperCase()));
   const reserveGal = Math.round(gph * 0.75 * 10) / 10;
 
+  // Map intermediate stop entries by code queue so waypoint identity & type follow the stop cleanly.
+  const stopQueueByCode = new Map<string, RouteStopEntry[]>();
+  if (params.stopEntries) {
+    for (const entry of params.stopEntries) {
+      const code = entry.code.trim().toUpperCase();
+      if (!code) continue;
+      const list = stopQueueByCode.get(code) ?? [];
+      list.push(entry);
+      stopQueueByCode.set(code, list);
+    }
+  }
+
   stationEtasIso[coords[0].icao] = new Date(etdEpochMs).toISOString();
   stationEtaLabels[coords[0].icao] = formatShortUtcStamp(etdEpochMs);
 
   const legs: MultiLegRow[] = [];
   let cursorMs = etdEpochMs;
   let tankBurnGal = 0;
+  let tankSegmentHasNoWind = false;
   let totalDistanceNm = 0;
   let totalFlightMin = 0;
   let totalFuelGal = 0;
   let nightArrivalCount = 0;
   let fuelWarningCount = 0;
+  let unconfirmedStopCount = 0;
+  let windUnavailableCount = 0;
+  let hasNoWindEstimate = false;
 
   for (let i = 0; i < coords.length - 1; i++) {
     const a = coords[i];
     const b = coords[i + 1];
     const distanceNm = Math.round(haversineNm(a.lat, a.lon, b.lat, b.lon));
     const trueCourseDeg = computeTrueCourseDeg(a.lat, a.lon, b.lat, b.lon);
-    const tailwindKt = Math.round(params.legTailwindsKt?.[i] ?? 0);
-    const groundspeedKt = Math.max(40, tas + tailwindKt);
+
+    // Resolve wind state: explicit `legWinds` takes precedence over legacy `legTailwindsKt`.
+    let windStatus: LegWindStatus = 'unavailable';
+    let tailwindKt: number | null = null;
+    if (params.legWinds && params.legWinds[i]) {
+      const ws = params.legWinds[i];
+      if (ws.status === 'valid' && ws.tailwindKt != null && Number.isFinite(ws.tailwindKt)) {
+        windStatus = 'valid';
+        tailwindKt = Math.round(ws.tailwindKt);
+      } else {
+        windStatus = ws.status === 'loading' ? 'loading' : 'unavailable';
+        tailwindKt = null;
+      }
+    } else if (params.legTailwindsKt && Number.isFinite(params.legTailwindsKt[i])) {
+      windStatus = 'valid';
+      tailwindKt = Math.round(params.legTailwindsKt[i]);
+    } else if (!params.legWinds && !params.legTailwindsKt) {
+      // Backwards-compatible default when callers omit wind objects entirely in pure geometry tests
+      windStatus = 'valid';
+      tailwindKt = 0;
+    }
+
+    const isNoWindEstimate = windStatus !== 'valid';
+    if (windStatus === 'unavailable') windUnavailableCount += 1;
+    if (isNoWindEstimate) {
+      hasNoWindEstimate = true;
+      tankSegmentHasNoWind = true;
+    }
+
+    const effectiveTw = tailwindKt ?? 0;
+    const groundspeedKt = Math.max(40, tas + effectiveTw);
     const eteMin = Math.max(5, Math.round((distanceNm / groundspeedKt) * 60));
 
     const depEpochMs = cursorMs;
@@ -200,12 +269,42 @@ export function buildMultiLegNavLog(params: {
     tankBurnGal = Math.round((tankBurnGal + fuelGal) * 10) / 10;
     const totalRequiredGal = Math.round((tankBurnGal + reserveGal) * 10) / 10;
     const exceedsFuelRange = usableFuel != null && totalRequiredGal > usableFuel;
+    const fuelAdequacyStatus: FuelAdequacyStatus = exceedsFuelRange
+      ? 'warning'
+      : tankSegmentHasNoWind
+        ? 'unverified'
+        : 'adequate';
+
     const arrivalDaylight = classifyDaylight(b.lat, b.lon, arrEpochMs);
     const isIntermediateStop = i < coords.length - 2;
-    const isFlyOverAfter = isIntermediateStop && flyOverSet.has(b.icao.toUpperCase());
-    const isOvernightAfter =
-      isIntermediateStop && !isFlyOverAfter && overnightSet.has(b.icao.toUpperCase());
 
+    let toStopId: string | null = null;
+    let stopTypeAfter: StopType | null = null;
+    if (isIntermediateStop) {
+      const codeUp = b.icao.toUpperCase();
+      if (params.stopEntries) {
+        const matched = stopQueueByCode.get(codeUp)?.shift();
+        if (matched) {
+          toStopId = matched.id;
+          stopTypeAfter = matched.type;
+        } else {
+          stopTypeAfter = 'unconfirmed';
+        }
+      } else if (flyOverSet.has(codeUp)) {
+        stopTypeAfter = 'fly-over';
+      } else if (overnightSet.has(codeUp)) {
+        stopTypeAfter = 'overnight';
+      } else {
+        stopTypeAfter = 'fuel-stop';
+      }
+    }
+
+    const isFlyOverAfter = stopTypeAfter === 'fly-over';
+    const isOvernightAfter = stopTypeAfter === 'overnight';
+    const needsStopTypeConfirmation = stopTypeAfter === 'unconfirmed';
+    const resetsFuelAfter = stopTypeAfter != null && isExplicitFuelResetStop(stopTypeAfter);
+
+    if (needsStopTypeConfirmation) unconfirmedStopCount += 1;
     if (arrivalDaylight === 'NIGHT' && !isFlyOverAfter) nightArrivalCount += 1;
     if (exceedsFuelRange) fuelWarningCount += 1;
 
@@ -220,12 +319,15 @@ export function buildMultiLegNavLog(params: {
       index: i,
       from: a.icao,
       to: b.icao,
+      toStopId,
       fromLat: a.lat,
       fromLon: a.lon,
       toLat: b.lat,
       toLon: b.lon,
       distanceNm,
       trueCourseDeg,
+      windStatus,
+      isNoWindEstimate,
       tailwindKt,
       groundspeedKt,
       eteMin,
@@ -240,19 +342,24 @@ export function buildMultiLegNavLog(params: {
       reserveGal,
       totalRequiredGal,
       exceedsFuelRange,
+      fuelAdequacyStatus,
       arrivalDaylight,
+      stopTypeAfter,
+      needsStopTypeConfirmation,
       isOvernightAfter,
       isFlyOverAfter,
     });
 
     if (isIntermediateStop) {
-      if (isFlyOverAfter) {
-        cursorMs = arrEpochMs; // 0-min turnaround; keep accumulating tankBurnGal
-      } else {
-        tankBurnGal = 0; // refueled at this fuel stop
+      if (resetsFuelAfter) {
+        tankBurnGal = 0; // explicitly confirmed fuel stop / overnight refuels the tank
+        tankSegmentHasNoWind = false;
         cursorMs = isOvernightAfter
           ? nextMorningDepartureMs(arrEpochMs, etdEpochMs)
           : arrEpochMs + turnMin * 60_000;
+      } else {
+        // Fly-Over OR Unconfirmed: 0-min turnaround and NEVER silently reset cumulative fuel burn
+        cursorMs = arrEpochMs;
       }
     } else {
       cursorMs = arrEpochMs;
@@ -269,5 +376,8 @@ export function buildMultiLegNavLog(params: {
     totalFuelGal: Math.round(totalFuelGal * 10) / 10,
     nightArrivalCount,
     fuelWarningCount,
+    unconfirmedStopCount,
+    windUnavailableCount,
+    hasNoWindEstimate,
   };
 }

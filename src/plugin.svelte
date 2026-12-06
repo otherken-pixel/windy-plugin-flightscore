@@ -95,6 +95,7 @@
   import {
     loadRecentRoutes,
     rememberRecentRoute,
+    restoreStopEntriesFromRoute,
     type SavedWindyRoute,
   } from './lib/recentRoutes';
   import {
@@ -102,6 +103,20 @@
     summarizeRouteLegs,
     type RouteCoordPoint,
   } from './lib/routeGeo';
+  import {
+    createStopId,
+    parseStopCodes,
+    reconcileStopEntries,
+    updateStopEntryType,
+    type ExplicitStopType,
+    type RouteStopEntry,
+  } from './lib/routeStops';
+  import {
+    buildInvalidatedLegWinds,
+    serializeWindRequestKey,
+    WindRequestTracker,
+    type LegWindState,
+  } from './lib/windState';
   import {
     buildForeFlightRouteString,
     buildPreflightShareText,
@@ -143,11 +158,21 @@
   let gph = initialRoute?.gph ?? 13.5;
   let usableFuelGal = 60;
   let turnTimeMin = 45;
-  let overnightStops: string[] = [];
-  let flyOverStops: string[] = [];
+  let stopEntries: RouteStopEntry[] =
+    urlPrefill?.stops != null
+      ? parseStopCodes(urlPrefill.stops).map((code) => ({
+          id: createStopId(code),
+          code,
+          type: 'fuel-stop',
+        }))
+      : initialRoute
+        ? restoreStopEntriesFromRoute(initialRoute)
+        : [];
   let focusedLegIndex: number | null = null;
   let navLog: MultiLegNavLog | null = null;
-  let legTailwindsKt: Record<number, number> = {};
+  let legWinds: Record<number, LegWindState> = {};
+  const windTracker = new WindRequestTracker();
+  let lastWindInputSignature = '';
   let activeMagCourseDeg: number | null = null;
   const defaultEtd = new Date(Math.ceil((Date.now() + 2 * 3600_000) / 1800_000) * 1800_000);
   let etdDateUtc = defaultEtd.toISOString().slice(0, 10);
@@ -434,21 +459,47 @@
     routeLayers = [];
   }
 
+  function syncStopEntriesFromInput(defaultNewType: 'fuel-stop' | 'unconfirmed' = 'fuel-stop'): RouteStopEntry[] {
+    const codes = parseStopCodes(stopsInput);
+    stopEntries = reconcileStopEntries(stopEntries, codes, defaultNewType);
+    return stopEntries;
+  }
+
+  function currentWindSignature(coords: RouteCoordPoint[]): string {
+    const etdIso = currentEtdIso() ?? '';
+    return serializeWindRequestKey({
+      routeKey: coords.map((c) => c.icao).join('>'),
+      etdIso,
+      cruiseAltFt,
+      model: resolvePointForecastModel(windyProduct),
+      focusedLegIndex,
+    });
+  }
+
+  function invalidateWindsForCurrentInputs(coords: RouteCoordPoint[]): void {
+    const sig = currentWindSignature(coords);
+    lastWindInputSignature = sig;
+    windTracker.invalidate();
+    altitudeOptions = [];
+    legWinds = buildInvalidatedLegWinds(Math.max(0, coords.length - 1), 'loading');
+  }
+
   function updateSimAtProgress(pct: number): void {
     simProgressPct = Math.min(100, Math.max(0, Math.round(pct)));
     const coords = currentRouteCoords();
     if (coords.length < 2) return;
     const etdIso = currentEtdIso();
     const etdMs = etdIso ? Date.parse(etdIso) : Date.now();
-    const selectedAltRow = altitudeOptions.find((a) => a.altitudeFt === cruiseAltFt);
     const estEteMin =
-      selectedAltRow?.eteMinutes ?? Math.max(15, Math.round((totalDistNm / Math.max(60, tasKt)) * 60));
+      navLog?.totalFlightMin ??
+      Math.max(15, Math.round((totalDistNm / Math.max(60, tasKt)) * 60));
 
     const step = buildFlightSimStep({
       coords,
       progress01: simProgressPct / 100,
       etdEpochMs: etdMs,
       totalEteMin: estEteMin,
+      navLogLegs: navLog?.legs,
     });
     if (!step) return;
     simStep = step;
@@ -620,7 +671,9 @@
       const evalRow = assessment.stations.find((e) => e.icao === st.icao);
       const cat = evalRow?.flightCategory ?? 'UNAVAILABLE';
       const color = CAT_COLOR[cat] ?? CAT_COLOR.UNAVAILABLE;
-      const isFlyOver = flyOverStops.includes(st.icao.toUpperCase());
+      const isFlyOver = stopEntries.some(
+        (e) => e.code.toUpperCase() === st.icao.toUpperCase() && e.type === 'fly-over',
+      );
       const fuelQuote =
         showFuelPrices && !isFlyOver
           ? getSelectedFuelQuote(fuelByStation[st.icao.toUpperCase()], fuelType)
@@ -922,7 +975,9 @@
 
   async function refreshClientSideProfileAndWinds(coords: RouteCoordPoint[]): Promise<void> {
     if (!coords.length) {
+      windTracker.invalidate();
       altitudeOptions = [];
+      legWinds = {};
       sweetSpot = null;
       verticalProfile = null;
       return;
@@ -931,6 +986,14 @@
     const etdIso = currentEtdIso();
     const targetMs = etdIso ? Date.parse(etdIso) : Date.now();
     const product = resolvePointForecastModel(windyProduct);
+    const windReq = windTracker.begin({
+      routeKey: coords.map((c) => c.icao).join('>'),
+      etdIso: etdIso ?? '',
+      cruiseAltFt,
+      model: product,
+      focusedLegIndex,
+    });
+    lastWindInputSignature = windReq.key;
 
     // Always fetch Windy's client-side point forecast for each route airport (powers Model Outlook & ETD-anchored Sweet Spot).
     try {
@@ -944,6 +1007,7 @@
           return fcst ? ([c.icao, { product, forecastData: fcst }] as const) : null;
         }),
       );
+      if (!windTracker.isCurrent(windReq.seq, windReq.key)) return;
       const nextModelMap: Record<string, StationModelForecastInput> = {};
       for (const entry of stationEntries) {
         if (entry) nextModelMap[entry[0]] = entry[1];
@@ -959,9 +1023,8 @@
           gph,
           usableFuelGal,
           turnTimeMin,
-          overnightStops,
-          flyOverStops,
-          legTailwindsKt,
+          stopEntries,
+          legWinds,
         });
         assessment = evaluateRoutePreview(
           weatherData.stations,
@@ -990,8 +1053,11 @@
       /* ignore station model fetch failure */
     }
 
+    if (!windTracker.isCurrent(windReq.seq, windReq.key)) return;
+
     if (coords.length < 2) {
       altitudeOptions = [];
+      legWinds = {};
       sweetSpot = null;
       verticalProfile = null;
       return;
@@ -1020,45 +1086,69 @@
     const baseStartMs = activeLeg ? activeLeg.depEpochMs : targetMs;
 
     try {
-      const results = await Promise.all(
-        points.map(async (pt) => {
-          const frac = sampledTotalNm > 0 ? pt.distNm / sampledTotalNm : 0;
-          const ptTargetMs = Math.round(baseStartMs + frac * estFlightMs);
-          const [fcst, elevRaw] = await Promise.all([
-            getMeteogramForecastData(product, { lat: pt.lat, lon: pt.lon })
-              .catch(() => null)
-              .then(
-                (m) =>
-                  m ??
-                  getPointForecastData(product, { lat: pt.lat, lon: pt.lon }, config.name).catch(
-                    () => null,
-                  ),
-              ),
-            getElevation(pt.lat, pt.lon).catch(() => 0),
-          ]);
-          const elevMeters =
-            typeof elevRaw === 'number'
-              ? elevRaw
-              : elevRaw && typeof elevRaw === 'object' && typeof elevRaw.data === 'number'
-                ? elevRaw.data
-                : 0;
-          const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
-          const col = parseWindyProfileColumn(fcst, ptTargetMs, terrainFt);
-          return {
-            fcst,
-            ptTargetMs,
-            sample: {
-              distNm: pt.distNm,
-              lat: pt.lat,
-              lon: pt.lon,
-              terrainFt,
-              freezingLevelFt: col.freezingLevelFt,
-              cloudBaseFt: col.cloudBaseFt,
-              cloudTopFt: col.cloudTopFt,
-            } satisfies ProfileSamplePoint,
-          };
-        }),
-      );
+      // Sample vertical profile points + per-leg midpoints so partial coverage stays leg-scoped.
+      const legsToEvaluate = activeLeg
+        ? [activeLeg]
+        : (navLog?.legs ?? []);
+      const [results, legMidForecasts] = await Promise.all([
+        Promise.all(
+          points.map(async (pt) => {
+            const frac = sampledTotalNm > 0 ? pt.distNm / sampledTotalNm : 0;
+            const ptTargetMs = Math.round(baseStartMs + frac * estFlightMs);
+            const [fcst, elevRaw] = await Promise.all([
+              getMeteogramForecastData(product, { lat: pt.lat, lon: pt.lon })
+                .catch(() => null)
+                .then(
+                  (m) =>
+                    m ??
+                    getPointForecastData(product, { lat: pt.lat, lon: pt.lon }, config.name).catch(
+                      () => null,
+                    ),
+                ),
+              getElevation(pt.lat, pt.lon).catch(() => 0),
+            ]);
+            const elevMeters =
+              typeof elevRaw === 'number'
+                ? elevRaw
+                : elevRaw && typeof elevRaw === 'object' && typeof elevRaw.data === 'number'
+                  ? elevRaw.data
+                  : 0;
+            const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
+            const col = parseWindyProfileColumn(fcst, ptTargetMs, terrainFt);
+            return {
+              fcst,
+              ptTargetMs,
+              sample: {
+                distNm: pt.distNm,
+                lat: pt.lat,
+                lon: pt.lon,
+                terrainFt,
+                freezingLevelFt: col.freezingLevelFt,
+                cloudBaseFt: col.cloudBaseFt,
+                cloudTopFt: col.cloudTopFt,
+              } satisfies ProfileSamplePoint,
+            };
+          }),
+        ),
+        Promise.all(
+          legsToEvaluate.map(async (leg) => {
+            const midLat = (leg.fromLat + leg.toLat) / 2;
+            const midLon = (leg.fromLon + leg.toLon) / 2;
+            const legMidMs = Math.round((leg.depEpochMs + leg.arrEpochMs) / 2);
+            const fcst =
+              (await getMeteogramForecastData(product, { lat: midLat, lon: midLon }).catch(
+                () => null,
+              )) ??
+              (await getPointForecastData(product, { lat: midLat, lon: midLon }, config.name).catch(
+                () => null,
+              ));
+            return { leg, legMidMs, fcst };
+          }),
+        ),
+      ]);
+
+      // Reject late / superseded responses before touching any state.
+      if (!windTracker.isCurrent(windReq.seq, windReq.key)) return;
 
       const samples = results.map((r) => r.sample);
       const courseDeg = computeTrueCourseDeg(
@@ -1082,37 +1172,46 @@
       }));
       const allWindSamples = extractRouteAveragedWinds(routePointForecasts, ladderWithCruise);
       const ladderWindSamples = allWindSamples.filter((s) => faaLadder.includes(s.altitudeFt));
-      altitudeOptions = computeAltitudeOptions({
-        samples: ladderWindSamples.length ? ladderWindSamples : allWindSamples,
-        trueCourseDeg: courseDeg,
-        routeDistNm: sampledTotalNm || 50,
-        tasKt,
-        gph,
-      });
+      altitudeOptions = allWindSamples.length
+        ? computeAltitudeOptions({
+            samples: ladderWindSamples.length ? ladderWindSamples : allWindSamples,
+            trueCourseDeg: courseDeg,
+            routeDistNm: sampledTotalNm || 50,
+            tasKt,
+            gph,
+          })
+        : [];
 
-      // Always recompute wind-adjusted groundspeed at exact `cruiseAltFt` (never lock stale winds
-      // across ETD/altitude changes and never fall back to 3,000 ft surface winds).
-      const exactCruiseWind =
-        allWindSamples.find((s) => s.altitudeFt === cruiseAltFt) ??
-        allWindSamples[Math.floor(allWindSamples.length / 2)];
-      if (exactCruiseWind && navLog && navLog.legs.length > 0) {
-        const nextTw: Record<number, number> = activeLeg ? { ...legTailwindsKt } : {};
-        if (activeLeg) {
-          nextTw[activeLeg.index] = computeTailwindKt(
-            exactCruiseWind.windDirDeg,
-            exactCruiseWind.windSpeedKt,
-            activeLeg.trueCourseDeg,
+      // Apply leg-scoped wind state: valid calm (0 kt) stays valid; missing/empty stays 'unavailable'.
+      if (navLog && navLog.legs.length > 0) {
+        const nextWinds: Record<number, LegWindState> = activeLeg ? { ...legWinds } : {};
+        for (const item of legMidForecasts) {
+          const perLegSamples = extractRouteAveragedWinds(
+            [{ forecastData: item.fcst, targetEpochMs: item.legMidMs }],
+            [cruiseAltFt],
           );
-        } else {
-          for (const leg of navLog.legs) {
-            nextTw[leg.index] = computeTailwindKt(
-              exactCruiseWind.windDirDeg,
-              exactCruiseWind.windSpeedKt,
-              leg.trueCourseDeg,
-            );
+          const legSample = perLegSamples[0];
+          if (legSample) {
+            nextWinds[item.leg.index] = {
+              status: 'valid',
+              tailwindKt: computeTailwindKt(
+                legSample.windDirDeg,
+                legSample.windSpeedKt,
+                item.leg.trueCourseDeg,
+              ),
+              windDirDeg: legSample.windDirDeg,
+              windSpeedKt: legSample.windSpeedKt,
+            };
+          } else {
+            nextWinds[item.leg.index] = {
+              status: 'unavailable',
+              tailwindKt: null,
+              windDirDeg: null,
+              windSpeedKt: null,
+            };
           }
         }
-        legTailwindsKt = nextTw;
+        legWinds = nextWinds;
         navLog = buildMultiLegNavLog({
           coords,
           etdEpochMs: targetMs,
@@ -1120,9 +1219,8 @@
           gph,
           usableFuelGal,
           turnTimeMin,
-          overnightStops,
-          flyOverStops,
-          legTailwindsKt,
+          stopEntries,
+          legWinds,
         });
       }
 
@@ -1184,7 +1282,23 @@
         stationTicks,
       };
     } catch {
-      verticalProfile = null;
+      if (windTracker.isCurrent(windReq.seq, windReq.key)) {
+        verticalProfile = null;
+        altitudeOptions = [];
+        legWinds = buildInvalidatedLegWinds(Math.max(0, coords.length - 1), 'unavailable');
+        if (weatherData) {
+          navLog = buildMultiLegNavLog({
+            coords,
+            etdEpochMs: targetMs,
+            tasKt,
+            gph,
+            usableFuelGal,
+            turnTimeMin,
+            stopEntries,
+            legWinds,
+          });
+        }
+      }
     }
   }
 
@@ -1198,6 +1312,7 @@
       verticalProfile = null;
       return;
     }
+    syncStopEntriesFromInput();
     const coords = currentRouteCoords();
     const { totalNm } = summarizeRouteLegs(coords);
     const etdIso = currentEtdIso();
@@ -1206,6 +1321,11 @@
     if (focusedLegIndex != null && focusedLegIndex >= coords.length - 1) {
       focusedLegIndex = null;
     }
+    // Immediately invalidate stale winds whenever route, ETD, altitude, model, or focused leg changed.
+    const nextSig = currentWindSignature(coords);
+    if (nextSig !== lastWindInputSignature) {
+      invalidateWindsForCurrentInputs(coords);
+    }
     navLog = buildMultiLegNavLog({
       coords,
       etdEpochMs: etdMs,
@@ -1213,9 +1333,8 @@
       gph,
       usableFuelGal,
       turnTimeMin,
-      overnightStops,
-      flyOverStops,
-      legTailwindsKt,
+      stopEntries,
+      legWinds,
     });
     assessment = evaluateRoutePreview(
       weatherData.stations,
@@ -1276,10 +1395,12 @@
       weatherData = nextWeather;
       hazardsData = null;
       rawAlternateCandidates = [];
+      syncStopEntriesFromInput();
       recentRoutes = rememberRecentRoute({
         dep: depInput,
         dest: destInput,
         stops: stopsInput,
+        stopEntries,
         cruiseAltFt,
         flightRules,
         tasKt,
@@ -1292,8 +1413,8 @@
       if (shouldFit) {
         lastFittedRouteKey = routeKey;
         focusedLegIndex = null;
-        legTailwindsKt = {};
       }
+      invalidateWindsForCurrentInputs(coords);
 
       // Render route, risk band, NavLog, station cards, and client-side winds immediately —
       // never block the pilot on FAA TFR GeoServer or corridor alternates!
@@ -1364,25 +1485,19 @@
     void refreshClientSideProfileAndWinds(currentRouteCoords());
   }
 
-  function handleToggleOvernight(icao: string): void {
-    const code = icao.toUpperCase();
-    if (overnightStops.includes(code)) {
-      overnightStops = overnightStops.filter((s) => s !== code);
-    } else {
-      overnightStops = [...overnightStops, code];
-      flyOverStops = flyOverStops.filter((s) => s !== code);
-    }
-    recomputeAssessment(false);
-  }
-
-  function handleToggleFlyOver(icao: string): void {
-    const code = icao.toUpperCase();
-    if (flyOverStops.includes(code)) {
-      flyOverStops = flyOverStops.filter((s) => s !== code);
-    } else {
-      flyOverStops = [...flyOverStops, code];
-      overnightStops = overnightStops.filter((s) => s !== code);
-    }
+  function handleSetStopType(stopId: string | null, nextType: ExplicitStopType): void {
+    if (!stopId) return;
+    stopEntries = updateStopEntryType(stopEntries, stopId, nextType);
+    recentRoutes = rememberRecentRoute({
+      dep: depInput,
+      dest: destInput,
+      stops: stopsInput,
+      stopEntries,
+      cruiseAltFt,
+      flightRules,
+      tasKt,
+      gph,
+    });
     recomputeAssessment(false);
   }
 
@@ -1390,8 +1505,8 @@
     const prevDep = depInput;
     depInput = destInput;
     destInput = prevDep;
-    const stops = parseStopsList().reverse();
-    stopsInput = stops.join(', ');
+    stopEntries = [...syncStopEntriesFromInput()].reverse();
+    stopsInput = stopEntries.map((e) => e.code).join(', ');
     if (weatherData) void refreshWeather();
   }
 
@@ -1589,6 +1704,8 @@
     depInput = r.dep;
     destInput = r.dest;
     stopsInput = r.stops;
+    // Restore explicit stop types (or 'unconfirmed' for legacy routes) BEFORE navlog calculation.
+    stopEntries = restoreStopEntriesFromRoute(r);
     cruiseAltFt = r.cruiseAltFt;
     flightRules = r.flightRules;
     tasKt = r.tasKt || 115;
@@ -1810,7 +1927,9 @@
     if (typeof v === 'string' && v !== windyProduct) {
       windyProduct = v;
       if (weatherData) {
-        void refreshClientSideProfileAndWinds(currentRouteCoords());
+        const coords = currentRouteCoords();
+        invalidateWindsForCurrentInputs(coords);
+        recomputeAssessment(false);
       }
     }
   };
@@ -2366,12 +2485,20 @@
               <div class="fs-navlog-top">
                 <strong class="fs-mono">{leg.from}→{leg.to}</strong>
                 <span class="fs-mono fs-note">
-                  {leg.distanceNm} NM · {leg.groundspeedKt}kt GS ({leg.tailwindKt >= 0 ? `+${leg.tailwindKt}` : leg.tailwindKt}kt) · {Math.floor(leg.eteMin / 60)}h{String(leg.eteMin % 60).padStart(2, '0')}m
+                  {leg.distanceNm} NM · {leg.groundspeedKt}kt GS
+                  {#if leg.windStatus === 'valid' && leg.tailwindKt != null}
+                    ({leg.tailwindKt >= 0 ? `+${leg.tailwindKt}` : leg.tailwindKt}kt)
+                  {:else if leg.windStatus === 'loading'}
+                    (Updating winds… · No-wind estimate)
+                  {:else}
+                    (Wind unavailable · No-wind estimate)
+                  {/if}
+                  · {Math.floor(leg.eteMin / 60)}h{String(leg.eteMin % 60).padStart(2, '0')}m
                 </span>
               </div>
               <div class="fs-navlog-meta">
                 <span class="fs-mono fs-note">
-                  {leg.isFlyOverAfter ? 'Pass' : 'ETA'} {leg.arrLabel}
+                  {leg.isFlyOverAfter ? 'Pass' : 'ETA'} {leg.arrLabel}{#if leg.isNoWindEstimate} (No-wind estimate){/if}
                   {#if !leg.isFlyOverAfter}
                     {#if leg.arrivalDaylight === 'NIGHT'}
                       <span class="fs-warn"> · 🌙 Night</span>
@@ -2382,30 +2509,50 @@
                     {/if}
                   {/if}
                 </span>
-                <span class="fs-mono fs-note" class:fs-warn={leg.exceedsFuelRange}>
-                  {leg.fuelGal}g{#if leg.tankBurnGal > leg.fuelGal} ({leg.tankBurnGal}g tank){/if}{#if leg.exceedsFuelRange} ⚠ (+{leg.reserveGal}g res &gt; {usableFuelGal}g){/if}
+                <span
+                  class="fs-mono fs-note"
+                  class:fs-warn={leg.fuelAdequacyStatus === 'warning'}
+                  class:fs-fuel-ok={leg.fuelAdequacyStatus === 'adequate'}
+                >
+                  {leg.fuelGal}g{#if leg.tankBurnGal > leg.fuelGal} ({leg.tankBurnGal}g tank){/if}
+                  {#if leg.fuelAdequacyStatus === 'warning'}
+                    ⚠ {leg.totalRequiredGal}g req &gt; {usableFuelGal}g
+                  {:else if leg.fuelAdequacyStatus === 'unverified'}
+                    · No-wind estimate
+                  {/if}
                 </span>
               </div>
               {#if leg.index < navLog.legs.length - 1}
+                {#if leg.needsStopTypeConfirmation}
+                  <p class="fs-note fs-warn">
+                    Confirm stop type for <strong>{leg.to}</strong> before resetting fuel burn (older saved route):
+                  </p>
+                {/if}
                 <div class="fs-navlog-actions">
                   <button
                     type="button"
                     class="fs-chip"
-                    class:fs-chip--active={leg.isFlyOverAfter}
-                    on:click={() => handleToggleFlyOver(leg.to)}
+                    class:fs-chip--active={leg.stopTypeAfter === 'fly-over'}
+                    on:click={() => handleSetStopType(leg.toStopId, 'fly-over')}
                   >
-                    {leg.isFlyOverAfter ? `◇ Fly-Over @ ${leg.to} (0m)` : `⛽ Fuel Stop @ ${leg.to}`}
+                    ◇ Fly-Over
                   </button>
-                  {#if !leg.isFlyOverAfter}
-                    <button
-                      type="button"
-                      class="fs-chip"
-                      class:fs-chip--active={leg.isOvernightAfter}
-                      on:click={() => handleToggleOvernight(leg.to)}
-                    >
-                      {leg.isOvernightAfter ? `🌙 Overnight @ ${leg.to}` : `+ Overnight @ ${leg.to}`}
-                    </button>
-                  {/if}
+                  <button
+                    type="button"
+                    class="fs-chip"
+                    class:fs-chip--active={leg.stopTypeAfter === 'fuel-stop'}
+                    on:click={() => handleSetStopType(leg.toStopId, 'fuel-stop')}
+                  >
+                    ⛽ Fuel Stop
+                  </button>
+                  <button
+                    type="button"
+                    class="fs-chip"
+                    class:fs-chip--active={leg.stopTypeAfter === 'overnight'}
+                    on:click={() => handleSetStopType(leg.toStopId, 'overnight')}
+                  >
+                    🌙 Overnight
+                  </button>
                 </div>
               {/if}
             </div>
@@ -2440,7 +2587,7 @@
       />
       {#if simStep}
         <p class="fs-note fs-mono">
-          +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM remaining
+          +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM rem{#if simStep.groundspeedKt != null} · {simStep.groundspeedKt}kt GS{#if simStep.windStatus === 'valid' && simStep.tailwindKt != null} ({simStep.tailwindKt >= 0 ? `+${simStep.tailwindKt}` : simStep.tailwindKt}kt){:else if simStep.windStatus === 'unavailable'} (Wind unavailable · No-wind estimate){:else if simStep.isNoWindEstimate} (No-wind estimate){/if}{/if}
         </p>
       {:else}
         <p class="fs-note">Press Play or scrub to fly the route as Windy animates clouds &amp; radar.</p>
@@ -3883,6 +4030,9 @@
     padding: 1px 6px;
     border-radius: 5px;
     background: var(--fs-tlow);
+    color: var(--fs-low);
+  }
+  .fs-fuel-ok {
     color: var(--fs-low);
   }
 </style>

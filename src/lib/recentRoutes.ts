@@ -1,7 +1,14 @@
 /**
  * Local browser storage for recent/favorite routes inside the Windy plugin.
+ * Persists explicit per-stop types (`stopEntries`) keyed by stable waypoint identity.
  * Never transmitted to any backend.
  */
+
+import {
+  parseStopCodes,
+  sanitizeStoredStopEntries,
+  type RouteStopEntry,
+} from './routeStops';
 
 export const WINDY_RECENT_ROUTES_KEY = 'fs_windy_recent_routes_v1';
 const MAX_RECENT = 5;
@@ -10,11 +17,18 @@ export interface SavedWindyRoute {
   dep: string;
   dest: string;
   stops: string;
+  /** Explicit per-stop types keyed by stable waypoint id. Missing on older saved routes. */
+  stopEntries?: RouteStopEntry[];
   cruiseAltFt: number;
   flightRules: 'VFR' | 'IFR';
   tasKt: number;
   gph?: number;
   savedAt: number;
+}
+
+function normalizeRouteKey(dep: string, stops: string, dest: string): string {
+  const normStops = parseStopCodes(stops).join(',');
+  return `${dep.trim().toUpperCase()}|${normStops}|${dest.trim().toUpperCase()}`;
 }
 
 export function loadRecentRoutes(): SavedWindyRoute[] {
@@ -34,19 +48,28 @@ export function loadRecentRoutes(): SavedWindyRoute[] {
   }
 }
 
+/** Restore `RouteStopEntry[]` for a saved route (marks legacy routes with no saved types as `'unconfirmed'`). */
+export function restoreStopEntriesFromRoute(route: Pick<SavedWindyRoute, 'stops' | 'stopEntries'>): RouteStopEntry[] {
+  return sanitizeStoredStopEntries(route.stopEntries, route.stops ?? '');
+}
+
 export function rememberRecentRoute(route: Omit<SavedWindyRoute, 'savedAt'>): SavedWindyRoute[] {
   const dep = route.dep.trim().toUpperCase();
   const dest = route.dest.trim().toUpperCase();
   if (!dep || !dest) return loadRecentRoutes();
-  const key = `${dep}|${route.stops.trim().toUpperCase()}|${dest}`;
+  const normalizedStops = route.stopEntries
+    ? route.stopEntries.map((e) => e.code.trim().toUpperCase()).filter(Boolean).join(', ')
+    : route.stops.trim().toUpperCase();
+  const key = normalizeRouteKey(dep, normalizedStops, dest);
   const existing = loadRecentRoutes().filter(
-    (r) => `${r.dep}|${r.stops.trim().toUpperCase()}|${r.dest}` !== key,
+    (r) => normalizeRouteKey(r.dep, r.stops ?? '', r.dest) !== key,
   );
   const next: SavedWindyRoute[] = [
     {
       dep,
       dest,
-      stops: route.stops.trim().toUpperCase(),
+      stops: normalizedStops,
+      ...(route.stopEntries ? { stopEntries: route.stopEntries.map((e) => ({ ...e })) } : {}),
       cruiseAltFt: route.cruiseAltFt,
       flightRules: route.flightRules,
       tasKt: route.tasKt,

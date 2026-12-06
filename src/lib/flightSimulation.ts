@@ -1,10 +1,13 @@
 /**
  * Pure route flight-progress interpolation for "Simulate Flight" animation.
  * Moves an aircraft icon along the route while advancing Windy's timeline in sync.
+ * Uses the exact same per-leg wind state, groundspeed, and leg timestamps as the NavLog.
  */
 
 import { computeTrueCourseDeg } from './altitudeOptimizer';
+import type { MultiLegRow } from './multiLegNavLog';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
+import type { LegWindStatus } from './windState';
 
 export interface FlightSimStep {
   progress01: number;
@@ -14,6 +17,11 @@ export interface FlightSimStep {
   simEpochMs: number;
   elapsedMin: number;
   remainingNm: number;
+  legIndex?: number;
+  groundspeedKt?: number;
+  tailwindKt?: number | null;
+  windStatus?: LegWindStatus;
+  isNoWindEstimate?: boolean;
 }
 
 export function buildFlightSimStep(params: {
@@ -21,6 +29,7 @@ export function buildFlightSimStep(params: {
   progress01: number;
   etdEpochMs: number;
   totalEteMin: number;
+  navLogLegs?: readonly MultiLegRow[];
 }): FlightSimStep | null {
   const { coords } = params;
   if (coords.length < 2) return null;
@@ -49,10 +58,32 @@ export function buildFlightSimStep(params: {
   const lat = a.lat + (b.lat - a.lat) * frac;
   const lon = a.lon + (b.lon - a.lon) * frac;
   const headingDeg = computeTrueCourseDeg(a.lat, a.lon, b.lat, b.lon);
+  const remainingNm = Math.round(totalNm - targetDist);
+
+  const navLeg = params.navLogLegs?.[legIdx];
+  if (navLeg) {
+    const legDurMs = Math.max(60_000, navLeg.arrEpochMs - navLeg.depEpochMs);
+    const simEpochMs = Math.round(navLeg.depEpochMs + frac * legDurMs);
+    const elapsedMin = Math.max(0, Math.round((simEpochMs - params.etdEpochMs) / 60_000));
+    return {
+      progress01: p,
+      lat,
+      lon,
+      headingDeg,
+      simEpochMs,
+      elapsedMin,
+      remainingNm,
+      legIndex: legIdx,
+      groundspeedKt: navLeg.groundspeedKt,
+      tailwindKt: navLeg.tailwindKt,
+      windStatus: navLeg.windStatus,
+      isNoWindEstimate: navLeg.isNoWindEstimate,
+    };
+  }
+
   const eteMin = Math.max(10, Math.round(params.totalEteMin));
   const elapsedMin = Math.round(p * eteMin);
   const simEpochMs = params.etdEpochMs + elapsedMin * 60_000;
-  const remainingNm = Math.round(totalNm - targetDist);
 
   return {
     progress01: p,
@@ -62,5 +93,6 @@ export function buildFlightSimStep(params: {
     simEpochMs,
     elapsedMin,
     remainingNm,
+    legIndex: legIdx,
   };
 }

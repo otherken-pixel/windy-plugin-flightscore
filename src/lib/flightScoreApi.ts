@@ -254,6 +254,14 @@ export async function fetchSharedRoute(
   };
 }
 
+/**
+ * Receiver contract for `/app/create?handoff=v1&route=…` (FlightScore `createFlightDeepLink.ts`):
+ * at most departure + destination + 8 intermediate points, and a `route` value of at most
+ * 1000 characters. Larger routes are rejected whole by the app, so the plugin never emits one.
+ */
+export const MAX_HANDOFF_ROUTE_TOKENS = 10;
+export const MAX_HANDOFF_ROUTE_PARAM_LENGTH = 1000;
+
 /** Build the one-click "Open draft in FlightScore" URL (supports versioned `handoff=v1` route tokens). */
 export function buildFlightScoreDeepLink(params: {
   dep: string;
@@ -302,8 +310,13 @@ export function buildFlightScoreDeepLink(params: {
       }
     }
     tokens.push(dest);
-    sp.set('handoff', 'v1');
-    sp.set('route', tokens.join(';'));
+    const routeParam = tokens.join(';');
+    // Never emit a route the app would reject: fall back to dep/stops/dest (the preview
+    // discloses the dropped coordinate detours and gates the handoff on acknowledgement).
+    if (tokens.length <= MAX_HANDOFF_ROUTE_TOKENS && routeParam.length <= MAX_HANDOFF_ROUTE_PARAM_LENGTH) {
+      sp.set('handoff', 'v1');
+      sp.set('route', routeParam);
+    }
   }
 
   if (params.altFt != null && Number.isFinite(params.altFt)) {
@@ -444,6 +457,12 @@ export function buildFlightScoreHandoffPreview(params: {
   const differences: string[] = [];
   if (extraStops.length > 0) {
     differences.push(`Stops beyond first 8 dropped: ${extraStops.join(', ')}`);
+  }
+  if (customWps.length > 0 && !outRouteV1) {
+    const labels = customWps.map((cw) => cw.icao.trim().toUpperCase() || 'WPT').join(', ');
+    differences.push(
+      `Coordinate detours not transferred (${labels}) — route exceeds ${MAX_HANDOFF_ROUTE_TOKENS} points; re-add them in FlightScore`,
+    );
   }
   if (params.stopEntries && params.stopEntries.length > 0) {
     const typedDesc = params.stopEntries

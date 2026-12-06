@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Check scoring copy against upstream scoring-core (when token is configured)
+        env:
+          FLIGHTSCORE_REPO_TOKEN: ${{ secrets.FLIGHTSCORE_REPO_TOKEN }}
+        if: ${{ env.FLIGHTSCORE_REPO_TOKEN != '' }}
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            "https://x-access-token:${FLIGHTSCORE_REPO_TOKEN}@github.com/otherken-pixel/flightscore.git" /tmp/flightscore
+          git -C /tmp/flightscore sparse-checkout set packages/scoring-core/src
+          echo "SCORING_CORE_DIR=/tmp/flightscore/packages/scoring-core/src" >> "$GITHUB_ENV"
+      - run: npm run verify

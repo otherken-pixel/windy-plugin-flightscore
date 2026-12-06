@@ -212,3 +212,91 @@ export function buildFlightScoreDeepLink(params: {
   sp.set('source', 'windy-plugin');
   return `${origin}/app/create?${sp.toString()}`;
 }
+
+export interface FlightScoreHandoffPreview {
+  url: string;
+  transfers: string[];
+  notTransferred: string[];
+}
+
+const STOP_TYPE_LABEL: Record<string, string> = {
+  'fly-over': 'Fly-Over',
+  'fuel-stop': 'Fuel Stop',
+  overnight: 'Overnight',
+  unconfirmed: 'Unconfirmed',
+};
+
+/**
+ * Build an explicit pre-handoff summary listing exactly what carries over into FlightScore
+ * `/app/create` and what stays in Windy (never silently dropping stop types or aircraft assumptions).
+ */
+export function buildFlightScoreHandoffPreview(params: {
+  dep: string;
+  dest: string;
+  stops?: string[];
+  stopEntries?: ReadonlyArray<{ code: string; type: string }>;
+  altFt?: number | null;
+  etdIso?: string | null;
+  etdDisplay?: string | null;
+  rules?: 'VFR' | 'IFR';
+  tasKt?: number | null;
+  gph?: number | null;
+  usableFuelGal?: number | null;
+  appOrigin?: string;
+}): FlightScoreHandoffPreview {
+  const dep = params.dep.trim().toUpperCase();
+  const dest = params.dest.trim().toUpperCase();
+  const allStops = (
+    params.stopEntries?.length
+      ? params.stopEntries.map((s) => s.code.trim().toUpperCase())
+      : (params.stops ?? []).map((s) => s.trim().toUpperCase())
+  ).filter(Boolean);
+  const transferredStops = allStops.slice(0, 4);
+  const extraStops = allStops.slice(4);
+
+  const url = buildFlightScoreDeepLink({
+    dep,
+    dest,
+    stops: transferredStops,
+    altFt: params.altFt,
+    etdIso: params.etdIso,
+    rules: params.rules,
+    appOrigin: params.appOrigin,
+  });
+
+  const routeChain = [dep, ...transferredStops, dest].filter(Boolean).join(' → ') || '—';
+  const transfers: string[] = [`Route: ${routeChain}`];
+  if (params.etdDisplay || params.etdIso) {
+    transfers.push(`ETD: ${params.etdDisplay || params.etdIso}`);
+  }
+  if (params.altFt != null && Number.isFinite(params.altFt)) {
+    const altLabel =
+      params.altFt >= 18000
+        ? `FL${Math.round(params.altFt / 100)}`
+        : `${Math.round(params.altFt).toLocaleString()} ft`;
+    transfers.push(`Cruise: ${altLabel}${params.rules ? ` ${params.rules}` : ''}`);
+  } else if (params.rules) {
+    transfers.push(`Rules: ${params.rules}`);
+  }
+
+  const notTransferred: string[] = [];
+  if (params.stopEntries && params.stopEntries.length > 0) {
+    const typedDesc = params.stopEntries
+      .map((s) => `${s.code.trim().toUpperCase()} (${STOP_TYPE_LABEL[s.type] ?? s.type})`)
+      .join(', ');
+    notTransferred.push(`Stop types (${typedDesc}) — re-confirm Fuel Stop vs. Fly-Over in FlightScore`);
+  }
+  if (extraStops.length > 0) {
+    notTransferred.push(`Stops beyond the first 4 (${extraStops.join(', ')}) — add manually in FlightScore`);
+  }
+  if (params.tasKt || params.gph || params.usableFuelGal) {
+    const perfParts: string[] = [];
+    if (params.tasKt) perfParts.push(`${Math.round(params.tasKt)} kt TAS`);
+    if (params.gph) perfParts.push(`${params.gph} GPH`);
+    if (params.usableFuelGal) perfParts.push(`${params.usableFuelGal} gal usable`);
+    notTransferred.push(`Aircraft assumptions (${perfParts.join(' · ')}) — uses your FlightScore aircraft profile`);
+  }
+  notTransferred.push('Windy map layers, model overlays, and un-synced local personal minimums');
+
+  return { url, transfers, notTransferred };
+}

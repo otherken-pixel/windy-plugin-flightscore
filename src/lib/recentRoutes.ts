@@ -31,6 +31,34 @@ function normalizeRouteKey(dep: string, stops: string, dest: string): string {
   return `${dep.trim().toUpperCase()}|${normStops}|${dest.trim().toUpperCase()}`;
 }
 
+/**
+ * Format a route code list for display in the pinned summary header so intermediate stops
+ * and round-trips (e.g. `KEQY → KUZA → KEQY`) are never hidden.
+ */
+export function formatRouteDisplayLabel(codes: readonly string[]): string {
+  const clean = codes.map((c) => c.trim().toUpperCase()).filter(Boolean);
+  if (!clean.length) return '— → —';
+  if (clean.length === 1) return `${clean[0]} → —`;
+  if (clean.length <= 4) return clean.join(' → ');
+  const stopCount = clean.length - 2;
+  return `${clean[0]} → … (${stopCount} stops) → ${clean[clean.length - 1]}`;
+}
+
+/**
+ * Format a compact chip label for Recent Routes so routes with different intermediate stops
+ * never look like duplicates (e.g. `KUZA→KISM` vs `KUZA→KCLT→KISM`).
+ */
+export function formatRecentRouteChipLabel(
+  route: Pick<SavedWindyRoute, 'dep' | 'stops' | 'dest'>,
+): string {
+  const dep = route.dep.trim().toUpperCase();
+  const dest = route.dest.trim().toUpperCase();
+  const stops = parseStopCodes(route.stops ?? '');
+  if (!stops.length) return `${dep}→${dest}`;
+  if (stops.length === 1) return `${dep}→${stops[0]}→${dest}`;
+  return `${dep}→(+${stops.length})→${dest}`;
+}
+
 export function loadRecentRoutes(): SavedWindyRoute[] {
   try {
     const raw = localStorage.getItem(WINDY_RECENT_ROUTES_KEY);

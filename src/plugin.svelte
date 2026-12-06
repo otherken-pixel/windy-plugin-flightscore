@@ -82,6 +82,7 @@
   } from './lib/flightscoreLink';
   import {
     buildFlightScoreDeepLink,
+    buildFlightScoreHandoffPreview,
     fetchCorridorAlternates,
     fetchCorridorHazards,
     fetchRouteWeather,
@@ -115,6 +116,8 @@
   } from './lib/personalMinimums';
   import {
     loadRecentRoutes,
+    formatRecentRouteChipLabel,
+    formatRouteDisplayLabel,
     rememberRecentRoute,
     restoreStopEntriesFromRoute,
     type SavedWindyRoute,
@@ -2029,6 +2032,17 @@
     store.set('overlay', id);
   }
 
+  function handleStepSim(deltaMin: number): void {
+    stopSimulation();
+    const totalMin = Math.max(
+      15,
+      navLog?.totalFlightMin || Math.round((totalDistNm / Math.max(55, tasKt)) * 60),
+    );
+    const deltaPct = (deltaMin / totalMin) * 100;
+    const nextPct = Math.max(0, Math.min(100, Math.round((simProgressPct + deltaPct) / 5) * 5));
+    updateSimAtProgress(nextPct);
+  }
+
   function handlePanToCoords(lat: number, lon: number): void {
     map.setView([lat, lon], 9);
   }
@@ -2182,7 +2196,7 @@
   const SVG_W = 280;
   const SVG_H = 135;
   const PAD_L = 26;
-  const PAD_R = 8;
+  const PAD_R = 14;
   const PAD_T = 10;
   const PAD_B = 20;
   const pxX = (distNm: number, total: number) =>
@@ -2267,6 +2281,20 @@
     altFt: cruiseAltFt,
     etdIso: currentEtdIso(),
     rules: flightRules,
+  });
+
+  $: handoffPreview = buildFlightScoreHandoffPreview({
+    dep: depInput,
+    dest: destInput,
+    stops: parseStopsList(),
+    stopEntries,
+    altFt: cruiseAltFt,
+    etdIso: currentEtdIso(),
+    etdDisplay: planEtdDisplay?.combined ?? null,
+    rules: flightRules,
+    tasKt,
+    gph,
+    usableFuelGal,
   });
 
   $: targetWindyLevel = altitudeFtToWindyLevel(cruiseAltFt);
@@ -2407,87 +2435,90 @@
     </button>
   </header>
 
-  <!-- Always-visible Pinned Top Summary -->
-  <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
-    <div class="fs-section-head">
-      <strong class="fs-mono fs-top-route">
-        {#if routeInputsDirty}
-          {loadedRouteKey.replace(/>/g, ' → ')}
-        {:else}
-          {depInput.trim().toUpperCase() || '—'} → {destInput.trim().toUpperCase() || '—'}
-        {/if}
-        {#if totalDistNm > 0 && weatherData}
-          <span class="fs-muted">· {totalDistNm} NM</span>
-        {/if}
-      </strong>
-      <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
-    </div>
-    {#if routeInputsDirty}
-      <p class="fs-note fs-warn">
-        Showing previous route — press Check Route Weather to load {pendingRouteCodes.join(' → ')}
-      </p>
-    {/if}
-    {#if planEtdDisplay}
-      <p class="fs-mono fs-note">ETD: {planEtdDisplay.combined}</p>
-    {/if}
-    {#if assessment && weatherData}
-      <div class="fs-band-pills">
-        <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
-        <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
-      </div>
-    {:else if errorMsg}
+  <!-- Always-visible Sticky Top Summary + 3-View Navigation -->
+  <div class="fs-sticky-chrome">
+    <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
       <div class="fs-section-head">
-        <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
-        <button type="button" class="fs-chip" disabled={loading} on:click={() => void refreshWeather()}>
-          Retry
+        <strong class="fs-mono fs-top-route">
+          {#if routeInputsDirty}
+            {formatRouteDisplayLabel(loadedRouteKey.split('>'))}
+          {:else}
+            {formatRouteDisplayLabel(pendingRouteCodes)}
+          {/if}
+          {#if totalDistNm > 0 && weatherData}
+            <span class="fs-muted">· {totalDistNm} NM</span>
+          {/if}
+        </strong>
+        <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
+      </div>
+      {#if routeInputsDirty}
+        <p class="fs-note fs-warn">
+          Showing previous route — press Check Route Weather to load {formatRouteDisplayLabel(pendingRouteCodes)}
+        </p>
+      {/if}
+      {#if planEtdDisplay}
+        <p class="fs-mono fs-note">ETD: {planEtdDisplay.combined}</p>
+      {/if}
+      {#if assessment && weatherData}
+        <div class="fs-band-pills">
+          <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+          <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
+          <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
+        </div>
+      {:else if errorMsg}
+        <div class="fs-section-head">
+          <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
+          <button type="button" class="fs-chip" disabled={loading} on:click={() => void refreshWeather()}>
+            Retry
+          </button>
+        </div>
+      {/if}
+      {#if missingRouteStations.length}
+        <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
+      {:else if navLog && navLog.windUnavailableCount > 0}
+        <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
+      {:else if navLog?.hasNoWindEstimate}
+        <p class="fs-note">Loading upper winds…</p>
+      {/if}
+    </div>
+
+    {#if weatherData && mapVsPlanSync.anyDiffers && mapVsPlanSync.summary}
+      <div class="fs-mismatch-bar">
+        <span class="fs-mono fs-note">{mapVsPlanSync.summary}</span>
+        <button type="button" class="fs-chip fs-chip--active" on:click={handleSyncMapToPlan}>
+          Sync Map
         </button>
       </div>
     {/if}
-    {#if missingRouteStations.length}
-      <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
-    {:else if navLog && navLog.windUnavailableCount > 0}
-      <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
-    {:else if navLog?.hasNoWindEstimate}
-      <p class="fs-note">Loading upper winds…</p>
-    {/if}
-  </div>
 
-  {#if weatherData && mapVsPlanSync.anyDiffers && mapVsPlanSync.summary}
-    <div class="fs-mismatch-bar">
-      <span class="fs-mono fs-note">{mapVsPlanSync.summary}</span>
-      <button type="button" class="fs-chip fs-chip--active" on:click={handleSyncMapToPlan}>
-        Sync Map
+    <!-- 3-View Navigation: Route · Weather · Tools -->
+    <nav class="fs-tabs" aria-label="FlightScore views">
+      <button
+        type="button"
+        class="fs-tab"
+        class:fs-tab--active={activeTab === 'route'}
+        on:click={() => (activeTab = 'route')}
+      >
+        Route
       </button>
-    </div>
-  {/if}
-
-  <!-- 3-View Navigation: Route · Weather · Tools -->
-  <nav class="fs-tabs" aria-label="FlightScore views">
-    <button
-      type="button"
-      class="fs-tab"
-      class:fs-tab--active={activeTab === 'route'}
-      on:click={() => (activeTab = 'route')}
-    >
-      Route
-    </button>
-    <button
-      type="button"
-      class="fs-tab"
-      class:fs-tab--active={activeTab === 'weather'}
-      on:click={() => (activeTab = 'weather')}
-    >
-      Weather
-    </button>
-    <button
-      type="button"
-      class="fs-tab"
-      class:fs-tab--active={activeTab === 'tools'}
-      on:click={() => (activeTab = 'tools')}
-    >
-      Tools
-    </button>
-  </nav>
+      <button
+        type="button"
+        class="fs-tab"
+        class:fs-tab--active={activeTab === 'weather'}
+        on:click={() => (activeTab = 'weather')}
+      >
+        Weather
+      </button>
+      <button
+        type="button"
+        class="fs-tab"
+        class:fs-tab--active={activeTab === 'tools'}
+        on:click={() => (activeTab = 'tools')}
+      >
+        Tools
+      </button>
+    </nav>
+  </div>
 
   {#if activeTab === 'tools'}
   <div class="fs-card fs-account-card">
@@ -2826,7 +2857,7 @@
         <span class="fs-note">Recent:</span>
         {#each recentRoutes as r}
           <button type="button" class="fs-chip" on:click={() => handleLoadRecent(r)}>
-            {r.dep}→{r.dest}
+            {formatRecentRouteChipLabel(r)}
           </button>
         {/each}
       </div>
@@ -2842,31 +2873,6 @@
       <strong>Route incomplete — missing coordinates for {missingRouteStations.join(', ')}</strong>
       <p class="fs-note">
         Trip distance, ETA, fuel totals, and vertical profile are withheld until all waypoints resolve. Check spelling or remove the missing waypoint.
-      </p>
-    </div>
-  {/if}
-
-  {#if assessment}
-    <div class="fs-card fs-band-card" data-band={assessment.band}>
-      <div class="fs-band-header">
-        <div class="fs-band-pills">
-          <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
-          <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
-        </div>
-        {#if totalDistNm > 0}
-          <span class="fs-mono fs-muted">{totalDistNm} NM</span>
-        {/if}
-      </div>
-      <p class="fs-limiter">{assessment.headlineLimiter}</p>
-      <p class="fs-disclaimer">
-        {#if assessment.outlookSource === 'MODEL'}
-          Client-side {assessment.outlookSourceLabel} — not an official aviation forecast.
-        {:else if assessment.outlookSource === 'MIXED'}
-          Combined official METAR/TAF + client-side Windy model outlook{weatherData?.fetchedAt ? ` (${weatherData.fetchedAt.slice(11, 16)}Z)` : ''}.
-        {:else}
-          Weather-only preview from official METAR/TAF{weatherData?.fetchedAt ? ` (${weatherData.fetchedAt.slice(11, 16)}Z)` : ''}.
-        {/if}
-        Full FlightScore briefing adds NOTAMs, TFRs, FRAT, W&amp;B, and fuel.
       </p>
     </div>
   {/if}
@@ -3023,9 +3029,15 @@
             <button
               type="button"
               class="fs-compare-col"
+              class:fs-compare-col--active={Math.abs(windyTimestamp - departureComparison.optionA.etdEpochMs) <= 30 * 60_000}
               on:click={() => departureComparison && handleSelectCompareOptionOnMap(departureComparison.optionA.etdEpochMs)}
             >
-              <strong class="fs-mono">{departureComparison.optionA.label}</strong>
+              <div class="fs-section-head" style="width:100%">
+                <strong class="fs-mono">{departureComparison.optionA.label}</strong>
+                {#if Math.abs(windyTimestamp - departureComparison.optionA.etdEpochMs) <= 30 * 60_000}
+                  <span class="fs-map-active-tag">On map</span>
+                {/if}
+              </div>
               <span class="fs-mono fs-note">{departureComparison.optionA.etdLocalAndUtc}</span>
               <span class="fs-band-pill" data-band={departureComparison.optionA.band}>{departureComparison.optionA.band}</span>
               {#if departureComparison.optionA.windAdjustedTotalsAvailable && departureComparison.optionA.totalFlightMin != null && departureComparison.optionA.totalFuelGal != null}
@@ -3047,9 +3059,15 @@
             <button
               type="button"
               class="fs-compare-col"
+              class:fs-compare-col--active={Math.abs(windyTimestamp - departureComparison.optionB.etdEpochMs) <= 30 * 60_000}
               on:click={() => departureComparison && handleSelectCompareOptionOnMap(departureComparison.optionB.etdEpochMs)}
             >
-              <strong class="fs-mono">{departureComparison.optionB.label}</strong>
+              <div class="fs-section-head" style="width:100%">
+                <strong class="fs-mono">{departureComparison.optionB.label}</strong>
+                {#if Math.abs(windyTimestamp - departureComparison.optionB.etdEpochMs) <= 30 * 60_000}
+                  <span class="fs-map-active-tag">On map</span>
+                {/if}
+              </div>
               <span class="fs-mono fs-note">{departureComparison.optionB.etdLocalAndUtc}</span>
               <span class="fs-band-pill" data-band={departureComparison.optionB.band}>{departureComparison.optionB.band}</span>
               {#if departureComparison.optionB.windAdjustedTotalsAvailable && departureComparison.optionB.totalFlightMin != null && departureComparison.optionB.totalFuelGal != null}
@@ -3100,10 +3118,18 @@
   {#if weatherData && totalDistNm > 0}
     <div class="fs-card">
       <div class="fs-section-head">
-        <span class="fs-label">Simulate Flight (time-synced weather)</span>
-        <button type="button" class="fs-chip" class:fs-chip--active={simPlaying} on:click={handleToggleSimPlay}>
-          {simPlaying ? '⏸ Pause' : '▶ Play Flight'}
-        </button>
+        <span class="fs-label">Simulate Flight &amp; Map Layers</span>
+        <div class="fs-band-pills">
+          <button type="button" class="fs-chip" title="Step back 15 min" on:click={() => handleStepSim(-15)}>
+            -15m
+          </button>
+          <button type="button" class="fs-chip" class:fs-chip--active={simPlaying} on:click={handleToggleSimPlay}>
+            {simPlaying ? '⏸ Pause' : '▶ Play Flight'}
+          </button>
+          <button type="button" class="fs-chip" title="Step forward 15 min" on:click={() => handleStepSim(15)}>
+            +15m
+          </button>
+        </div>
       </div>
       <input
         class="fs-slider"
@@ -3122,8 +3148,34 @@
           +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM rem{#if simStep.groundspeedKt != null} · {simStep.groundspeedKt}kt GS{#if simStep.windStatus === 'valid' && simStep.tailwindKt != null} ({simStep.tailwindKt >= 0 ? `+${simStep.tailwindKt}` : simStep.tailwindKt}kt){:else if simStep.windStatus === 'unavailable'} (Wind unavailable · No-wind estimate){:else if simStep.isNoWindEstimate} (No-wind estimate){/if}{/if}
         </p>
       {:else}
-        <p class="fs-note">Press Play or scrub to fly the route as Windy animates clouds &amp; radar.</p>
+        <p class="fs-note">Press Play or scrub while switching Windy layers below (explicit click only).</p>
       {/if}
+      <div class="fs-sim-layers">
+        <p class="fs-note fs-mono">
+          Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(11, 16)}Z
+        </p>
+        <div class="fs-row fs-wrap">
+          {#each WINDY_QUICK_OVERLAYS as ov}
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={windyOverlay === ov.id}
+              on:click={() => handleSelectOverlay(ov.id)}
+            >
+              {ov.label}
+            </button>
+          {/each}
+          <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
+            Sync Alt ({targetWindyLevel.code})
+          </button>
+          <button type="button" class="fs-chip" on:click={handleSyncEtd}>
+            Jump to ETD
+          </button>
+          <button type="button" class="fs-chip" on:click={handleFitRoute}>
+            Fit Route
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
   {/if}
@@ -3456,13 +3508,10 @@
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sync')}>
-        {openSections.sync ? '▾' : '▸'} Windy Map Sync (explicit click only)
+        {openSections.sync ? '▾' : '▸'} Map Overlays (Cirrus ASCs &amp; Fuel Prices)
       </button>
     </div>
     {#if openSections.sync}
-      <p class="fs-note fs-mono">
-        Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(0, 16)}Z
-      </p>
       <div class="fs-row fs-wrap">
         <button
           type="button"
@@ -3681,27 +3730,6 @@
           </div>
         {/if}
       {/if}
-      <div class="fs-row fs-wrap">
-        <button type="button" class="fs-chip" on:click={handleFitRoute}>
-          Fit Route
-        </button>
-        <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
-          Sync Alt ({targetWindyLevel.code})
-        </button>
-        <button type="button" class="fs-chip" on:click={handleSyncEtd}>
-          Jump to ETD
-        </button>
-        {#each WINDY_QUICK_OVERLAYS as ov}
-          <button
-            type="button"
-            class="fs-chip"
-            class:fs-chip--active={windyOverlay === ov.id}
-            on:click={() => handleSelectOverlay(ov.id)}
-          >
-            {ov.label}
-          </button>
-        {/each}
-      </div>
     {/if}
   </div>
   {/if}
@@ -3943,9 +3971,24 @@
     {/if}
   </div>
 
-  <a class="fs-cta" href={deepLinkHref} target="_blank" rel="noopener noreferrer">
-    Open Full Briefing in FlightScore →
-  </a>
+  <div class="fs-card fs-handoff-card">
+    <span class="fs-label">FlightScore Handoff Preview</span>
+    <div class="fs-handoff-list">
+      <p class="fs-note"><strong>Transfers:</strong></p>
+      {#each handoffPreview.transfers as item}
+        <p class="fs-note fs-mono">✓ {item}</p>
+      {/each}
+    </div>
+    <div class="fs-handoff-list">
+      <p class="fs-note"><strong>Not transferred (stays in Windy):</strong></p>
+      {#each handoffPreview.notTransferred as item}
+        <p class="fs-note">• {item}</p>
+      {/each}
+    </div>
+    <a class="fs-cta" href={handoffPreview.url} target="_blank" rel="noopener noreferrer">
+      Open Full Briefing in FlightScore →
+    </a>
+  </div>
   {/if}
 </section>
 
@@ -4576,6 +4619,18 @@
   .fs-fuel-ok {
     color: var(--fs-low);
   }
+  .fs-sticky-chrome {
+    position: sticky;
+    top: -12px;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--fs-bg);
+    padding: 4px 0 6px;
+    margin: -4px 0 0;
+    border-bottom: 1px solid var(--fs-border);
+  }
   .fs-top-summary {
     gap: 5px;
     border-left: 3px solid var(--fs-border-strong);
@@ -4650,6 +4705,34 @@
   }
   .fs-compare-col:hover {
     border-color: var(--fs-blue);
+  }
+  .fs-compare-col--active {
+    border-color: var(--fs-blue);
+    box-shadow: inset 0 0 0 1px rgba(155, 189, 236, 0.35);
+  }
+  .fs-map-active-tag {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--fs-blue);
+    background: rgba(155, 189, 236, 0.14);
+    padding: 1px 5px;
+    border-radius: 999px;
+  }
+  .fs-sim-layers {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 6px;
+    border-top: 1px solid var(--fs-border);
+  }
+  .fs-handoff-card {
+    gap: 6px;
+  }
+  .fs-handoff-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .fs-compare-notes,
   .fs-compare-leg {

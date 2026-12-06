@@ -188,11 +188,13 @@ export async function fetchSharedRoute(
   };
 }
 
-/** Build the one-click "Open Full Briefing in FlightScore" URL. */
+/** Build the one-click "Open draft in FlightScore" URL (supports versioned `handoff=v1` route tokens). */
 export function buildFlightScoreDeepLink(params: {
   dep: string;
   dest: string;
   stops?: string[];
+  stopEntries?: ReadonlyArray<{ code: string; type: string }>;
+  customWaypoints?: ReadonlyArray<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }>;
   altFt?: number | null;
   etdIso?: string | null;
   rules?: 'VFR' | 'IFR';
@@ -200,10 +202,44 @@ export function buildFlightScoreDeepLink(params: {
 }): string {
   const origin = (params.appOrigin ?? DEFAULT_FLIGHTSCORE_APP_ORIGIN).replace(/\/+$/, '');
   const sp = new URLSearchParams();
-  if (params.dep.trim()) sp.set('dep', params.dep.trim().toUpperCase());
-  if (params.dest.trim()) sp.set('dest', params.dest.trim().toUpperCase());
-  const cleanStops = (params.stops ?? []).map((s) => s.trim().toUpperCase()).filter(Boolean).slice(0, 4);
-  if (cleanStops.length) sp.set('stops', cleanStops.join(','));
+  const dep = params.dep.trim().toUpperCase();
+  const dest = params.dest.trim().toUpperCase();
+  if (dep) sp.set('dep', dep);
+  if (dest) sp.set('dest', dest);
+  const allStops = (
+    params.stopEntries?.length
+      ? params.stopEntries.map((s) => s.code.trim().toUpperCase())
+      : (params.stops ?? []).map((s) => s.trim().toUpperCase())
+  )
+    .filter(Boolean)
+    .slice(0, 8);
+  if (allStops.length) sp.set('stops', allStops.join(','));
+
+  // Emit versioned `handoff=v1` route token list when coordinate detours, stop types, or >4 stops exist
+  const customWps = params.customWaypoints ?? [];
+  if (dep && dest && (customWps.length > 0 || (params.stopEntries && params.stopEntries.length > 0) || allStops.length > 4)) {
+    const tokens: string[] = [dep];
+    for (let i = 0; i <= allStops.length; i++) {
+      for (const cw of customWps) {
+        if (cw.afterIcaoIndex === i && Number.isFinite(cw.lat) && Number.isFinite(cw.lon)) {
+          const safeLabel = cw.icao.trim().toUpperCase().replace(/[^A-Z0-9 _-]/g, '').slice(0, 12) || 'WPT';
+          tokens.push(`@${safeLabel},${cw.lat.toFixed(4)},${cw.lon.toFixed(4)}:fly-over`);
+        }
+      }
+      if (i < allStops.length) {
+        const entryType = params.stopEntries?.[i]?.type;
+        const typeSuffix =
+          entryType === 'fly-over' || entryType === 'fuel-stop' || entryType === 'overnight'
+            ? `:${entryType}`
+            : '';
+        tokens.push(`${allStops[i]}${typeSuffix}`);
+      }
+    }
+    tokens.push(dest);
+    sp.set('handoff', 'v1');
+    sp.set('route', tokens.join(';'));
+  }
+
   if (params.altFt != null && Number.isFinite(params.altFt)) {
     sp.set('alt', String(Math.round(params.altFt)));
   }
@@ -269,8 +305,8 @@ export function buildFlightScoreHandoffPreview(params: {
       : (params.stops ?? []).map((s) => s.trim().toUpperCase())
   ).filter(Boolean);
   const customWps = params.customWaypoints ?? [];
-  const transferredStops = allStops.slice(0, 4);
-  const extraStops = allStops.slice(4);
+  const transferredStops = allStops.slice(0, 8);
+  const extraStops = allStops.slice(8);
 
   // Build full Windy route display (including coordinate detours at their exact positions)
   const windyParts: string[] = [];
@@ -290,6 +326,8 @@ export function buildFlightScoreHandoffPreview(params: {
     dep,
     dest,
     stops: transferredStops,
+    stopEntries: params.stopEntries,
+    customWaypoints: customWps,
     altFt: params.altFt,
     etdIso: params.etdIso,
     rules: params.rules,
@@ -300,11 +338,27 @@ export function buildFlightScoreHandoffPreview(params: {
   const parsedOut = new URL(url);
   const outDep = parsedOut.searchParams.get('dep') ?? '';
   const outDest = parsedOut.searchParams.get('dest') ?? '';
-  const outStops = (parsedOut.searchParams.get('stops') ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const draftCanReceive = [outDep, ...outStops, outDest].filter(Boolean).join(' → ') || '—';
+  const outRouteV1 = parsedOut.searchParams.get('handoff') === 'v1' ? parsedOut.searchParams.get('route') : null;
+  let draftCanReceive: string;
+  if (outRouteV1) {
+    draftCanReceive = outRouteV1
+      .split(';')
+      .map((tok) => {
+        const body = tok.split(':')[0];
+        if (body.startsWith('@')) {
+          const [lbl, latS, lonS] = body.slice(1).split(',');
+          return `${lbl} (${Number(latS).toFixed(2)}, ${Number(lonS).toFixed(2)})`;
+        }
+        return body;
+      })
+      .join(' → ');
+  } else {
+    const outStops = (parsedOut.searchParams.get('stops') ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    draftCanReceive = [outDep, ...outStops, outDest].filter(Boolean).join(' → ') || '—';
+  }
 
   const transfers: string[] = [`Route: ${draftCanReceive}`];
   if (params.etdDisplay || params.etdIso) {
@@ -321,18 +375,14 @@ export function buildFlightScoreHandoffPreview(params: {
   }
 
   const differences: string[] = [];
-  if (customWps.length > 0) {
-    const cwLabels = customWps.map((c) => `${c.icao} (${c.lat.toFixed(2)}, ${c.lon.toFixed(2)})`).join(', ');
-    differences.push(`Coordinate detour dropped: ${cwLabels} — not supported by current /app/create link`);
-  }
   if (extraStops.length > 0) {
-    differences.push(`Stops beyond first 4 dropped: ${extraStops.join(', ')}`);
+    differences.push(`Stops beyond first 8 dropped: ${extraStops.join(', ')}`);
   }
   if (params.stopEntries && params.stopEntries.length > 0) {
     const typedDesc = params.stopEntries
       .map((s) => `${s.code.trim().toUpperCase()} (${STOP_TYPE_LABEL[s.type] ?? s.type})`)
       .join(', ');
-    differences.push(`Stop types not preserved (${typedDesc}) — re-confirm Fuel Stop vs. Fly-Over in FlightScore`);
+    differences.push(`Stop types (${typedDesc}) — confirm Fuel Stop vs. Fly-Over in FlightScore`);
   }
 
   const notTransferred: string[] = [...differences];

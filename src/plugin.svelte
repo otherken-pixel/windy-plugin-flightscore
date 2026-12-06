@@ -174,8 +174,9 @@
   } from './lib/windyLevels';
   import { resolvePointForecastModel } from './lib/windyPayload';
 
-  type PanelTab = 'route' | 'weather' | 'tools';
-  let activeTab: PanelTab = 'route';
+  type PanelTab = 'plan' | 'review' | 'brief';
+  let activeTab: PanelTab = 'plan';
+  let showPerfAssumptions = false;
   let selectedStationIcao: string | null = null;
   let selectedRunwayByIcao: Record<string, string> = {};
   let compareEnabled = false;
@@ -1913,7 +1914,7 @@
       if (Number.isFinite(parsed)) setEtdFromEpochMs(parsed);
     }
 
-    activeTab = 'route';
+    activeTab = 'review';
     await refreshWeather();
 
     // If flight only specified eteHours (no tasKt), derive approximate TAS from route distance
@@ -2621,36 +2622,36 @@
       </div>
     {/if}
 
-    <!-- 3-View Navigation: Route · Weather · Tools -->
-    <nav class="fs-tabs" aria-label="FlightScore views">
+    <!-- 3-View Workflow: Plan · Review · Brief (Section 7) -->
+    <nav class="fs-tabs" aria-label="FlightScore workflow">
       <button
         type="button"
         class="fs-tab"
-        class:fs-tab--active={activeTab === 'route'}
-        on:click={() => (activeTab = 'route')}
+        class:fs-tab--active={activeTab === 'plan'}
+        on:click={() => (activeTab = 'plan')}
       >
-        Route
+        Plan
       </button>
       <button
         type="button"
         class="fs-tab"
-        class:fs-tab--active={activeTab === 'weather'}
-        on:click={() => (activeTab = 'weather')}
+        class:fs-tab--active={activeTab === 'review'}
+        on:click={() => (activeTab = 'review')}
       >
-        Weather
+        Review
       </button>
       <button
         type="button"
         class="fs-tab"
-        class:fs-tab--active={activeTab === 'tools'}
-        on:click={() => (activeTab = 'tools')}
+        class:fs-tab--active={activeTab === 'brief'}
+        on:click={() => (activeTab = 'brief')}
       >
-        Tools
+        Brief
       </button>
     </nav>
   </div>
 
-  {#if activeTab === 'tools'}
+  {#if activeTab === 'plan'}
   <div class="fs-card fs-account-card">
     {#if !fsLinked}
       <div class="fs-section-head">
@@ -2808,7 +2809,7 @@
   {/if}
   {/if}
 
-  {#if activeTab === 'route'}
+  {#if activeTab === 'plan'}
   <div class="fs-card">
     <div class="fs-route-row">
       <div class="fs-grow">
@@ -2834,7 +2835,7 @@
       <input id="fs-stops" class="fs-input fs-mono" bind:value={stopsInput} placeholder="KUES, KBUU" />
     </div>
 
-    <div class="fs-grid-4">
+    <div class="fs-grid-2">
       <div>
         <label class="fs-label" for="fs-alt">Alt (ft)</label>
         <input
@@ -2849,32 +2850,6 @@
         />
       </div>
       <div>
-        <label class="fs-label" for="fs-tas">TAS</label>
-        <input
-          id="fs-tas"
-          class="fs-input fs-mono"
-          type="number"
-          step="5"
-          min="55"
-          max="350"
-          bind:value={tasKt}
-          on:change={() => recomputeAssessment(false)}
-        />
-      </div>
-      <div>
-        <label class="fs-label" for="fs-gph">GPH</label>
-        <input
-          id="fs-gph"
-          class="fs-input fs-mono"
-          type="number"
-          step="0.5"
-          min="3"
-          max="80"
-          bind:value={gph}
-          on:change={() => recomputeAssessment(false)}
-        />
-      </div>
-      <div>
         <label class="fs-label" for="fs-rules">Rules</label>
         <select id="fs-rules" class="fs-input" bind:value={flightRules} on:change={() => recomputeAssessment(false)}>
           <option value="VFR">VFR</option>
@@ -2883,34 +2858,69 @@
       </div>
     </div>
 
-    <div class="fs-grid-2">
-      <div>
-        <label class="fs-label" for="fs-usable-fuel">Usable Fuel (gal)</label>
-        <input
-          id="fs-usable-fuel"
-          class="fs-input fs-mono"
-          type="number"
-          step="5"
-          min="0"
-          max="400"
-          bind:value={usableFuelGal}
-          on:change={() => recomputeAssessment(false)}
-        />
-      </div>
-      <div>
-        <label class="fs-label" for="fs-turn-min">Fuel Stop (min)</label>
-        <input
-          id="fs-turn-min"
-          class="fs-input fs-mono"
-          type="number"
-          step="15"
-          min="0"
-          max="240"
-          bind:value={turnTimeMin}
-          on:change={() => recomputeAssessment(false)}
-        />
-      </div>
+    <div class="fs-section-head">
+      <button type="button" class="fs-collapse-btn" on:click={() => (showPerfAssumptions = !showPerfAssumptions)}>
+        {showPerfAssumptions ? '▾' : '▸'} Performance &amp; fuel assumptions ({tasKt} kt · {gph} GPH · {usableFuelGal} gal)
+      </button>
     </div>
+    {#if showPerfAssumptions}
+      <div class="fs-grid-2">
+        <div>
+          <label class="fs-label" for="fs-tas">TAS (kt)</label>
+          <input
+            id="fs-tas"
+            class="fs-input fs-mono"
+            type="number"
+            step="5"
+            min="55"
+            max="350"
+            bind:value={tasKt}
+            on:change={() => recomputeAssessment(false)}
+          />
+        </div>
+        <div>
+          <label class="fs-label" for="fs-gph">Fuel Burn (GPH)</label>
+          <input
+            id="fs-gph"
+            class="fs-input fs-mono"
+            type="number"
+            step="0.5"
+            min="3"
+            max="80"
+            bind:value={gph}
+            on:change={() => recomputeAssessment(false)}
+          />
+        </div>
+      </div>
+      <div class="fs-grid-2">
+        <div>
+          <label class="fs-label" for="fs-usable-fuel">Usable Fuel (gal)</label>
+          <input
+            id="fs-usable-fuel"
+            class="fs-input fs-mono"
+            type="number"
+            step="5"
+            min="0"
+            max="400"
+            bind:value={usableFuelGal}
+            on:change={() => recomputeAssessment(false)}
+          />
+        </div>
+        <div>
+          <label class="fs-label" for="fs-turn-min">Fuel Stop (min)</label>
+          <input
+            id="fs-turn-min"
+            class="fs-input fs-mono"
+            type="number"
+            step="15"
+            min="0"
+            max="240"
+            bind:value={turnTimeMin}
+            on:change={() => recomputeAssessment(false)}
+          />
+        </div>
+      </div>
+    {/if}
 
     {#if !cruiseAltCheck.compliant && cruiseAltCheck.hint}
       <div class="fs-section-head">
@@ -2965,7 +2975,7 @@
 
     <div class="fs-row">
       <button type="button" class="fs-btn fs-btn--primary" disabled={loading} on:click={refreshWeather}>
-        {loading ? 'Checking…' : 'Check Route Weather'}
+        {loading ? 'Checking…' : 'Check route weather'}
       </button>
       <button
         type="button"
@@ -2976,8 +2986,8 @@
         {pickOnMapMode ? 'Picking…' : 'Pick on map'}
       </button>
       {#if weatherData}
-        <button type="button" class="fs-chip" on:click={handleFitRoute}>
-          Fit Route
+        <button type="button" class="fs-chip" on:click={() => (activeTab = 'review')}>
+          Open Review →
         </button>
       {/if}
     </div>
@@ -3008,7 +3018,28 @@
   {:else if weatherData && totalDistNm === 0}
     <div class="fs-card">
       <p class="fs-note">
-        Local flight at <strong class="fs-mono">{depInput.trim().toUpperCase() || '—'}</strong> — add a stop or different destination to build route legs, NavLog, and flight playback.
+        Local flight at <strong class="fs-mono">{depInput.trim().toUpperCase() || '—'}</strong> — airport weather is ready in Review. Add a stop or different destination to build route legs and playback.
+      </p>
+    </div>
+  {/if}
+  {/if}
+
+  {#if activeTab === 'review'}
+  {#if navLog && navLog.legs.length === 1}
+    {@const directLeg = navLog.legs[0]}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <span class="fs-label">En route · Direct Leg Summary</span>
+        <span class="fs-mono fs-note">{directLeg.distanceNm} NM · {directLeg.trueCourseDeg}°T</span>
+      </div>
+      <p class="fs-mono fs-note">
+        {directLeg.from} → {directLeg.to} · {directLeg.groundspeedKt} kt GS
+        {#if directLeg.windStatus === 'valid' && directLeg.tailwindKt != null}
+          ({directLeg.tailwindKt >= 0 ? `+${directLeg.tailwindKt}` : directLeg.tailwindKt} kt)
+        {:else}
+          (No-wind estimate)
+        {/if}
+        · {Math.floor(directLeg.eteMin / 60)}h{String(directLeg.eteMin % 60).padStart(2, '0')}m · {directLeg.fuelGal}g
       </p>
     </div>
   {/if}
@@ -3342,7 +3373,7 @@
   {/if}
   {/if}
 
-  {#if activeTab === 'weather'}
+  {#if activeTab === 'review'}
   {#if verticalProfile}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -3666,11 +3697,11 @@
   {/if}
   {/if}
 
-  {#if activeTab === 'tools'}
+  {#if activeTab === 'review'}
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sync')}>
-        {openSections.sync ? '▾' : '▸'} Map Overlays (Cirrus ASCs &amp; Fuel Prices)
+        {openSections.sync ? '▾' : '▸'} Contingency · Map Overlays (Cirrus ASCs &amp; Fuel Prices)
       </button>
     </div>
     {#if openSections.sync}
@@ -3896,7 +3927,25 @@
   </div>
   {/if}
 
-  {#if activeTab === 'weather' && assessment?.stations.length}
+  {#if activeTab === 'review' && assessment?.stations.length}
+    <div class="fs-card">
+      <span class="fs-label">Departure · En route · Arrival Evidence List (keyboard &amp; screen-reader)</span>
+      <ul class="fs-evidence-list" role="list">
+        {#each assessment.stations as st (st.occurrenceId)}
+          <li>
+            <button
+              type="button"
+              class="fs-evidence-row"
+              aria-label={`Inspect ${st.icao} ${st.roleLabel ?? ''} at ${formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}`}
+              on:click={() => handlePanToStation(st.icao)}
+            >
+              <span class="fs-mono"><strong>{st.icao}</strong>{#if st.roleLabel} ({st.roleLabel}){/if} · {formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}</span>
+              <span class="fs-note">{st.exceedances[0] ?? st.coverageIssues[0] ?? st.sourceBadge}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
     <div class="fs-stations">
       {#each assessment.stations as st (st.occurrenceId)}
         {@const rwyBasis = getRunwayBasisRowsForStation(st)}
@@ -4058,7 +4107,7 @@
     </div>
   {/if}
 
-  {#if activeTab === 'tools'}
+  {#if activeTab === 'brief'}
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-link-btn" on:click={() => (showMinimums = !showMinimums)}>
@@ -4168,7 +4217,7 @@
     </div>
     {#if handoffPreview.status === 'blocked'}
       <p class="fs-note fs-warn">{handoffPreview.blockReason}</p>
-      <button type="button" class="fs-btn" on:click={() => (activeTab = 'route')}>
+      <button type="button" class="fs-btn" on:click={() => (activeTab = 'plan')}>
         Back to route
       </button>
     {:else if handoffPreview.status === 'subset'}
@@ -4177,7 +4226,7 @@
         <span>I understand the route differences above will not transfer into the draft.</span>
       </label>
       <div class="fs-row">
-        <button type="button" class="fs-btn fs-btn--primary" on:click={() => (activeTab = 'route')}>
+        <button type="button" class="fs-btn fs-btn--primary" on:click={() => (activeTab = 'plan')}>
           Back to route
         </button>
         {#if handoffSubsetAck}
@@ -4195,6 +4244,9 @@
         {handoffPreview.ctaLabel} →
       </a>
     {/if}
+    <p class="fs-note">
+      <strong>Preflight reminder (FAA AC 91-92):</strong> Windy is a weather exploration preview—not a complete briefing or filing tool. Complete and refresh your full official preflight briefing (NOTAMs, airspace/TFRs, aircraft performance, fuel, alternates, and weight &amp; balance) before departure. Opening a draft does not save or file a flight plan.
+    </p>
   </div>
   {/if}
 </section>
@@ -4884,7 +4936,8 @@
     color: var(--fs-ink2);
     font-size: 12px;
     font-weight: 700;
-    padding: 6px 8px;
+    min-height: 44px;
+    padding: 8px;
     border-radius: 7px;
     cursor: pointer;
   }
@@ -4946,6 +4999,34 @@
     align-items: flex-start;
     gap: 6px;
     cursor: pointer;
+  }
+  .fs-evidence-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .fs-evidence-row {
+    width: 100%;
+    min-height: 44px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--fs-border);
+    background: var(--fs-sunk);
+    color: var(--fs-ink);
+    text-align: left;
+    cursor: pointer;
+  }
+  .fs-evidence-row:hover,
+  .fs-evidence-row:focus-visible {
+    border-color: var(--fs-blue);
+    outline: none;
   }
   .fs-compare-notes,
   .fs-compare-leg {

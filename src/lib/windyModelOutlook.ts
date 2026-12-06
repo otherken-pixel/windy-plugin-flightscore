@@ -15,7 +15,11 @@ import {
   type BestRunwayWindResult,
   type RunwayGeometry,
 } from './runwayWind';
-import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
+import {
+  findNearestTimestampIndex,
+  parseFiniteForecastNumber,
+  unwrapWindyForecastData,
+} from './windyPayload';
 
 export interface WindyModelStationOutlook {
   available: boolean;
@@ -62,10 +66,8 @@ function numAt(data: Record<string, unknown>, keys: string[], idx: number): numb
   for (const k of keys) {
     const arr = data[k];
     if (Array.isArray(arr) && idx >= 0 && idx < arr.length) {
-      const raw = arr[idx];
-      if (raw == null) continue;
-      const n = Number(raw);
-      if (Number.isFinite(n)) return n;
+      const n = parseFiniteForecastNumber(arr[idx]);
+      if (n != null) return n;
     }
   }
   return null;

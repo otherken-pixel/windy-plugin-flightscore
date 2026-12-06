@@ -86,6 +86,29 @@ export function unwrapWindyForecastData(payload: unknown): UnwrappedWindyForecas
   return null;
 }
 
+/**
+ * Maximum allowed gap between a requested flight timestamp and the nearest available Windy
+ * forecast step (3 hours covers standard 1h and 3h NWP steps while rejecting out-of-range targets).
+ */
+export const MAX_FORECAST_TIME_DELTA_MS = 3 * 3_600_000;
+
+/**
+ * Parse a forecast array cell strictly as a finite number.
+ * Unlike `Number(val)`, returns `null` for `null`, `undefined`, booleans, and blank strings so
+ * missing wind or weather cells are NEVER silently coerced into `0` (calm wind / 0 ft).
+ */
+export function parseFiniteForecastNumber(val: unknown): number | null {
+  if (val == null || typeof val === 'boolean') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 /** Find the index in `timestampsMs` closest to `targetEpochMs`. */
 export function findNearestTimestampIndex(
   timestampsMs: number[],
@@ -101,4 +124,19 @@ export function findNearestTimestampIndex(
     }
   }
   return { idx, diffMs: bestDiff };
+}
+
+/**
+ * Find the nearest forecast timestamp index ONLY if it falls within `maxDeltaMs` of
+ * `targetEpochMs`. Returns `null` when the target time is outside forecast coverage.
+ */
+export function findTimestampIndexWithinCoverage(
+  timestampsMs: number[],
+  targetEpochMs: number,
+  maxDeltaMs: number = MAX_FORECAST_TIME_DELTA_MS,
+): { idx: number; diffMs: number } | null {
+  if (!timestampsMs.length || !Number.isFinite(targetEpochMs)) return null;
+  const hit = findNearestTimestampIndex(timestampsMs, targetEpochMs);
+  if (hit.diffMs > maxDeltaMs) return null;
+  return hit;
 }

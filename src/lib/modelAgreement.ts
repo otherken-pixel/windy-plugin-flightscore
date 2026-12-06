@@ -4,7 +4,11 @@
  */
 
 import { uvToWindDirSpeedKt } from './altitudeOptimizer';
-import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
+import {
+  findTimestampIndexWithinCoverage,
+  parseFiniteForecastNumber,
+  unwrapWindyForecastData,
+} from './windyPayload';
 
 export interface ModelSnapshot {
   product: string;
@@ -36,41 +40,46 @@ export function extractModelSnapshot(
   const unwrapped = unwrapWindyForecastData(forecastData);
   if (!unwrapped) return null;
   const { data, timestampsMs } = unwrapped;
-  const { idx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
+  const hit = findTimestampIndexWithinCoverage(timestampsMs, targetEpochMs);
+  if (!hit) return null;
+  const idx = hit.idx;
 
   let windDirDeg: number | null = null;
   let windSpeedKt: number | null = null;
   const uArr = data['wind_u-surface'];
   const vArr = data['wind_v-surface'];
   if (Array.isArray(uArr) && Array.isArray(vArr)) {
-    const u = Number(uArr[idx]);
-    const v = Number(vArr[idx]);
-    if (Number.isFinite(u) && Number.isFinite(v)) {
+    const u = parseFiniteForecastNumber(uArr[idx]);
+    const v = parseFiniteForecastNumber(vArr[idx]);
+    if (u != null && v != null) {
       const parsed = uvToWindDirSpeedKt(u, v);
       windDirDeg = parsed.dirDeg;
       windSpeedKt = parsed.speedKt;
     }
   } else if (Array.isArray(data.wind)) {
-    const spdMs = Number(data.wind[idx]);
-    if (Number.isFinite(spdMs)) {
+    const spdMs = parseFiniteForecastNumber(data.wind[idx]);
+    if (spdMs != null) {
       windSpeedKt = Math.round(spdMs * 1.943844);
     }
-    if (Array.isArray(data.windDir) && Number.isFinite(Number(data.windDir[idx]))) {
-      const d = ((Math.round(Number(data.windDir[idx])) % 360) + 360) % 360;
+    const rawDir = Array.isArray(data.windDir) ? parseFiniteForecastNumber(data.windDir[idx]) : null;
+    if (rawDir != null) {
+      const d = ((Math.round(rawDir) % 360) + 360) % 360;
       windDirDeg = d === 0 ? 360 : d;
     }
   }
 
   let cloudBaseFt: number | null = null;
   const cbaseArr = data['cbase-surface'] ?? data.cbase;
-  if (Array.isArray(cbaseArr) && cbaseArr[idx] != null && Number.isFinite(Number(cbaseArr[idx])) && Number(cbaseArr[idx]) > 0) {
-    cloudBaseFt = Math.round(Number(cbaseArr[idx]) * 3.28084);
+  const rawCbase = Array.isArray(cbaseArr) ? parseFiniteForecastNumber(cbaseArr[idx]) : null;
+  if (rawCbase != null && rawCbase > 0) {
+    cloudBaseFt = Math.round(rawCbase * 3.28084);
   }
 
   let precipMm: number | null = null;
   const precipArr = data['past3hprecip-surface'] ?? data['precip-surface'] ?? data.mm ?? data.precip;
-  if (Array.isArray(precipArr) && precipArr[idx] != null && Number.isFinite(Number(precipArr[idx]))) {
-    precipMm = Math.round(Number(precipArr[idx]) * 10) / 10;
+  const rawPrecip = Array.isArray(precipArr) ? parseFiniteForecastNumber(precipArr[idx]) : null;
+  if (rawPrecip != null) {
+    precipMm = Math.round(rawPrecip * 10) / 10;
   }
 
   if (windSpeedKt == null && cloudBaseFt == null && precipMm == null) return null;

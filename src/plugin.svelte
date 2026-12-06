@@ -352,6 +352,15 @@
 
   let routeLayers: WindyLeafletLayer[] = [];
   let lastFittedRouteKey = '';
+  let loadedRouteKey = '';
+
+  $: pendingRouteCodes = [
+    depInput.trim().toUpperCase(),
+    ...parseStopCodes(stopsInput),
+    destInput.trim().toUpperCase(),
+  ].filter(Boolean);
+  $: pendingRouteKey = pendingRouteCodes.join('>');
+  $: routeInputsDirty = Boolean(loadedRouteKey && pendingRouteKey && pendingRouteKey !== loadedRouteKey);
 
   const CAT_COLOR: Record<string, string> = {
     VFR: '#8ED48F',
@@ -1457,22 +1466,58 @@
     void refreshClientSideProfileAndWinds(coords);
   }
 
+  function clearRouteResults(): void {
+    weatherData = null;
+    stationModelForecasts = {};
+    cachedLegMidForecasts = [];
+    legWinds = {};
+    windTracker.invalidate();
+    lastWindInputSignature = '';
+    hazardsData = null;
+    rawAlternateCandidates = [];
+    vfrAlternates = [];
+    corridorFeeds = createIdleCorridorFeeds();
+    assessment = null;
+    navLog = null;
+    windowSlots = [];
+    altitudeOptions = [];
+    sweetSpot = null;
+    verticalProfile = null;
+    departureComparison = null;
+    modelAgreement = null;
+    totalDistNm = 0;
+    missingRouteStations = [];
+    selectedStationIcao = null;
+    loadedRouteKey = '';
+    lastFittedRouteKey = '';
+    lastMinFreezingFt = null;
+    clearMapOverlay();
+  }
+
   async function refreshWeather(): Promise<void> {
     const codes = currentRouteCodes();
     if (!codes.length) {
+      clearRouteResults();
       errorMsg = 'Enter at least one valid ICAO airport code.';
       return;
     }
+    const requestedRouteKey = codes.join('>');
     const seq = ++routeFetchSeq;
     loading = true;
     errorMsg = null;
     stopSimulation();
     simProgressPct = 0;
     simStep = null;
+    // Clear previous route results immediately when switching routes so a failed fetch
+    // can never leave old distance, risk band, navlog, or weather visible under the new route.
+    if (loadedRouteKey && requestedRouteKey !== loadedRouteKey) {
+      clearRouteResults();
+    }
     try {
       const nextWeather = await fetchRouteWeather(codes);
       if (seq !== routeFetchSeq) return;
       weatherData = nextWeather;
+      loadedRouteKey = requestedRouteKey;
       hazardsData = null;
       rawAlternateCandidates = [];
       syncStopEntriesFromInput();
@@ -2344,21 +2389,32 @@
   <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
     <div class="fs-section-head">
       <strong class="fs-mono fs-top-route">
-        {depInput.trim().toUpperCase() || '—'} → {destInput.trim().toUpperCase() || '—'}
-        {#if totalDistNm > 0}
+        {#if routeInputsDirty}
+          {loadedRouteKey.replace(/>/g, ' → ')}
+        {:else}
+          {depInput.trim().toUpperCase() || '—'} → {destInput.trim().toUpperCase() || '—'}
+        {/if}
+        {#if totalDistNm > 0 && weatherData}
           <span class="fs-muted">· {totalDistNm} NM</span>
         {/if}
       </strong>
       <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
     </div>
+    {#if routeInputsDirty}
+      <p class="fs-note fs-warn">
+        Showing previous route — press Analyze to load {pendingRouteCodes.join(' → ')}
+      </p>
+    {/if}
     {#if planEtdDisplay}
       <p class="fs-mono fs-note">ETD: {planEtdDisplay.combined}</p>
     {/if}
-    {#if assessment}
+    {#if assessment && weatherData}
       <div class="fs-band-pills">
         <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
         <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
       </div>
+    {:else if errorMsg}
+      <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
     {/if}
     {#if missingRouteStations.length}
       <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>

@@ -6,7 +6,11 @@
  */
 
 import { altitudeFtToWindyLevel } from './windyLevels';
-import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
+import {
+  findTimestampIndexWithinCoverage,
+  parseFiniteForecastNumber,
+  unwrapWindyForecastData,
+} from './windyPayload';
 
 export interface WindVectorSample {
   altitudeFt: number;
@@ -164,16 +168,18 @@ function extractAvailableUvLevels(
   const unwrapped = unwrapWindyForecastData(forecastData);
   if (!unwrapped) return [];
   const { data, timestampsMs } = unwrapped;
-  const { idx: bestIdx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
+  const hit = findTimestampIndexWithinCoverage(timestampsMs, targetEpochMs);
+  if (!hit) return [];
+  const bestIdx = hit.idx;
 
   const availableLevels: Array<{ altFt: number; u: number; v: number }> = [];
   for (const lvl of WINDY_PRESSURE_LEVELS_FT) {
     const uArr = data[`wind_u-${lvl.code}`];
     const vArr = data[`wind_v-${lvl.code}`];
     if (!Array.isArray(uArr) || !Array.isArray(vArr)) continue;
-    const u = Number(uArr[bestIdx]);
-    const v = Number(vArr[bestIdx]);
-    if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+    const u = parseFiniteForecastNumber(uArr[bestIdx]);
+    const v = parseFiniteForecastNumber(vArr[bestIdx]);
+    if (u == null || v == null) continue;
     availableLevels.push({ altFt: lvl.altFt, u, v });
   }
   return availableLevels;

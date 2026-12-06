@@ -7,7 +7,11 @@
 
 import type { CorridorPirep } from './flightScoreApi';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
-import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
+import {
+  findTimestampIndexWithinCoverage,
+  parseFiniteForecastNumber,
+  unwrapWindyForecastData,
+} from './windyPayload';
 
 export type FreezingLevelStatus = 'verified' | 'below-surface' | 'above-sampled' | 'unavailable';
 
@@ -125,7 +129,16 @@ export function parseWindyProfileColumn(
     };
   }
   const { data, timestampsMs } = unwrapped;
-  const { idx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
+  const hit = findTimestampIndexWithinCoverage(timestampsMs, targetEpochMs);
+  if (!hit) {
+    return {
+      freezingLevelFt: null,
+      freezingLevelStatus: 'unavailable',
+      cloudBaseFt: null,
+      cloudTopFt: null,
+    };
+  }
+  const idx = hit.idx;
 
   // Temperature in Windy point forecasts is Kelvin (or Celsius if < 100).
   const toC = (v: number): number => (v > 150 ? v - 273.15 : v);
@@ -133,10 +146,8 @@ export function parseWindyProfileColumn(
   for (const lvl of TEMP_LEVELS_FT) {
     const arr = lvl.key === 'temp-surface' ? (data['temp-surface'] ?? data.temp) : data[lvl.key];
     if (!Array.isArray(arr)) continue;
-    const raw = arr[idx];
-    if (raw == null) continue;
-    const val = Number(raw);
-    if (!Number.isFinite(val)) continue;
+    const val = parseFiniteForecastNumber(arr[idx]);
+    if (val == null) continue;
     if (lvl.altFt === 0 && terrainFt == null) {
       // Skip surface-altitude anchoring when terrain elevation itself is missing.
       continue;
@@ -175,12 +186,14 @@ export function parseWindyProfileColumn(
   let cloudBaseFt: number | null = null;
   let cloudTopFt: number | null = null;
   const cbaseArr = data['cbase-surface'] ?? data.cbase;
-  if (Array.isArray(cbaseArr) && Number.isFinite(Number(cbaseArr[idx])) && Number(cbaseArr[idx]) > 0) {
-    cloudBaseFt = Math.round(Number(cbaseArr[idx]) * 3.28084);
+  const rawCbase = Array.isArray(cbaseArr) ? parseFiniteForecastNumber(cbaseArr[idx]) : null;
+  if (rawCbase != null && rawCbase > 0) {
+    cloudBaseFt = Math.round(rawCbase * 3.28084);
   }
   const ctopArr = data['ctop-surface'] ?? data.ctop;
-  if (Array.isArray(ctopArr) && Number.isFinite(Number(ctopArr[idx])) && Number(ctopArr[idx]) > 0) {
-    const topFt = Math.round(Number(ctopArr[idx]) * 3.28084);
+  const rawCtop = Array.isArray(ctopArr) ? parseFiniteForecastNumber(ctopArr[idx]) : null;
+  if (rawCtop != null && rawCtop > 0) {
+    const topFt = Math.round(rawCtop * 3.28084);
     if (cloudBaseFt == null || topFt > cloudBaseFt) {
       cloudTopFt = topFt;
     }

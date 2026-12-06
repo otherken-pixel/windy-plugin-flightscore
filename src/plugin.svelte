@@ -4,6 +4,7 @@
   import { map, type WindyLeafletLayer } from '@windy/map';
   import { singleclick, type SingleClickEvent } from '@windy/singleclick';
   import store from '@windy/store';
+  import DepartureWindowStrip from './components/DepartureWindowStrip.svelte';
   import FlightScoreLogo from './components/FlightScoreLogo.svelte';
   import config from './pluginConfig';
   import {
@@ -4876,24 +4877,7 @@
       <div class="fs-section-head">
         <span class="fs-label">Departure Window (click hour to sync Windy)</span>
       </div>
-      <div class="fs-window-strip">
-        {#each windowSlots as slot}
-          <button
-            type="button"
-            class="fs-slot"
-            data-band={slot.band}
-            title={`${slot.labelZ} (${slot.sourceKind}): ${slot.band} — ${slot.limiter}${slot.modelAdvisories.length ? ` · Model advisory: ${slot.modelAdvisories.join('; ')}` : ''}`}
-            aria-label={`${slot.labelZ}: ${slot.band}, ${slot.limiter}${slot.modelAdvisories.length ? `, model advisory ${slot.modelAdvisories.join('; ')}` : ''}`}
-            on:click={() => handleSelectWindowSlot(slot)}
-          >
-            <span class="fs-mono fs-slot-hr">{slot.labelZ}</span>
-            <span class="fs-slot-dot" data-band={slot.band}></span>
-            {#if slot.modelAdvisories.length}
-              <span class="fs-slot-advisory" aria-hidden="true">!</span>
-            {/if}
-          </button>
-        {/each}
-      </div>
+      <DepartureWindowStrip slots={windowSlots} onSelect={handleSelectWindowSlot} />
       <p class="fs-note">Departure timing and altitude winds are shown separately; combined Sweet Spot star is disabled.</p>
     </div>
   {/if}
@@ -6004,12 +5988,6 @@
     margin: 4px 0 0;
     padding-left: 16px;
   }
-  .fs-slot-advisory {
-    font-size: 10px;
-    font-weight: 700;
-    color: var(--fs-mod);
-    line-height: 1;
-  }
   .fs-note {
     margin: 0;
     font-size: 11px;
@@ -6024,44 +6002,6 @@
     background: var(--fs-thigh);
     color: var(--fs-high);
     font-size: 12px;
-  }
-  .fs-window-strip {
-    display: flex;
-    gap: 5px;
-    overflow-x: auto;
-    padding-bottom: 2px;
-  }
-  .fs-slot {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    padding: 6px 8px;
-    border-radius: 10px;
-    border: 1px solid var(--fs-border);
-    background: var(--fs-sunk);
-    color: var(--fs-ink);
-    cursor: pointer;
-  }
-  .fs-slot-hr {
-    font-size: 10px;
-    font-weight: 600;
-  }
-  .fs-slot-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--fs-ink3);
-  }
-  .fs-slot-dot[data-band='Low Risk'] {
-    background: var(--fs-low);
-  }
-  .fs-slot-dot[data-band='Moderate Risk'] {
-    background: var(--fs-mod);
-  }
-  .fs-slot-dot[data-band='High Risk'] {
-    background: var(--fs-high);
   }
   .fs-alt-table {
     display: flex;

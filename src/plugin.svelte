@@ -404,7 +404,8 @@
     if (!weatherData) {
       return { coords: [], resolvedCoords: [], missingStations: [], isComplete: false };
     }
-    return assembleRouteCoords(weatherData.stations, customWaypoints);
+    const ordered = loadedRouteKey ? loadedRouteKey.split('>').filter(Boolean) : currentRouteCodes();
+    return assembleRouteCoords(weatherData.stations, customWaypoints, ordered);
   }
 
   function currentRouteCoords(): RouteCoordPoint[] {
@@ -1868,6 +1869,7 @@
     const { icaoStops, customCoords } = splitSavedFlightWaypoints(f.wps ?? []);
     stopsInput = icaoStops.join(', ');
     customWaypoints = customCoords;
+    syncStopEntriesFromInput();
     flightRules = f.flightRules === 'IFR' ? 'IFR' : 'VFR';
     if (f.cruiseAltFt != null && Number.isFinite(f.cruiseAltFt) && f.cruiseAltFt >= 500) {
       cruiseAltFt = Math.round(f.cruiseAltFt);
@@ -1886,6 +1888,7 @@
       if (Number.isFinite(parsed)) setEtdFromEpochMs(parsed);
     }
 
+    activeTab = 'route';
     await refreshWeather();
 
     // If flight only specified eteHours (no tasKt), derive approximate TAS from route distance
@@ -2873,6 +2876,12 @@
       <strong>Route incomplete — missing coordinates for {missingRouteStations.join(', ')}</strong>
       <p class="fs-note">
         Trip distance, ETA, fuel totals, and vertical profile are withheld until all waypoints resolve. Check spelling or remove the missing waypoint.
+      </p>
+    </div>
+  {:else if weatherData && totalDistNm === 0}
+    <div class="fs-card">
+      <p class="fs-note">
+        Local flight at <strong class="fs-mono">{depInput.trim().toUpperCase() || '—'}</strong> — add a stop or different destination to build route legs, NavLog, and flight playback.
       </p>
     </div>
   {/if}

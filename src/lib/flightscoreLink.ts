@@ -523,7 +523,11 @@ export function applyRemoteMinimumsToLocal(
   };
 }
 
-/** Separate saved-flight waypoints into ICAO codes (for airport weather) and custom lat/lon pins. */
+/**
+ * Separate saved-flight waypoints into ICAO codes (for airport weather + visible Stops input)
+ * and true non-ICAO custom lat/lon pins.
+ * Prioritizes valid 3–5 char ICAO codes even when FlightScore also attached lat/lon coordinates.
+ */
 export function splitSavedFlightWaypoints(wps: SavedFlightWaypoint[]): {
   icaoStops: string[];
   customCoords: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }>;
@@ -531,15 +535,20 @@ export function splitSavedFlightWaypoints(wps: SavedFlightWaypoint[]): {
   const icaoStops: string[] = [];
   const customCoords: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [];
   for (const w of wps) {
-    if (typeof w.lat === 'number' && typeof w.lon === 'number' && Number.isFinite(w.lat) && Number.isFinite(w.lon)) {
+    if (typeof w.icao === 'string' && /^[A-Z0-9]{3,5}$/i.test(w.icao.trim())) {
+      icaoStops.push(w.icao.trim().toUpperCase());
+    } else if (
+      typeof w.lat === 'number' &&
+      typeof w.lon === 'number' &&
+      Number.isFinite(w.lat) &&
+      Number.isFinite(w.lon)
+    ) {
       customCoords.push({
         icao: (w.label || w.icao || 'WPT').trim().toUpperCase().slice(0, 8),
         lat: w.lat,
         lon: w.lon,
         afterIcaoIndex: icaoStops.length,
       });
-    } else if (typeof w.icao === 'string' && /^[A-Z0-9]{3,5}$/i.test(w.icao.trim())) {
-      icaoStops.push(w.icao.trim().toUpperCase());
     }
   }
   return { icaoStops: icaoStops.slice(0, 6), customCoords };

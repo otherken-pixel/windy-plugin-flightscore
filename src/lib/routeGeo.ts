@@ -21,21 +21,45 @@ export interface AssembledRouteResult {
 
 /**
  * Assemble a complete route from fetched stations + optional custom coordinate waypoints.
+ * When `orderedCodes` is provided (e.g. `['KEQY', 'KUZA', 'KEQY']` or `['KEQY', 'KEQY']`),
+ * preserves the exact requested order including repeated endpoints on round-trip flights even
+ * when the backend deduplicates `stations`.
  * Never silently drops a missing waypoint and bridges the remaining stations.
  */
 export function assembleRouteCoords(
   stations: ReadonlyArray<{ icao: string; airport?: { lat: number; lon: number } | null }>,
   customWaypoints: ReadonlyArray<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [],
+  orderedCodes?: readonly string[],
 ): AssembledRouteResult {
   const resolvedCoords: RouteCoordPoint[] = [];
   const missingStations: string[] = [];
 
-  for (const s of stations) {
-    const apt = s.airport;
-    if (apt && Number.isFinite(apt.lat) && Number.isFinite(apt.lon)) {
-      resolvedCoords.push({ icao: s.icao, lat: apt.lat, lon: apt.lon });
-    } else {
-      missingStations.push(s.icao);
+  if (orderedCodes && orderedCodes.length > 0) {
+    const stationByIcao = new Map<string, { icao: string; airport?: { lat: number; lon: number } | null }>();
+    for (const s of stations) {
+      stationByIcao.set(s.icao.trim().toUpperCase(), s);
+    }
+    const seenMissing = new Set<string>();
+    for (const rawCode of orderedCodes) {
+      const code = rawCode.trim().toUpperCase();
+      if (!code) continue;
+      const st = stationByIcao.get(code);
+      const apt = st?.airport;
+      if (apt && Number.isFinite(apt.lat) && Number.isFinite(apt.lon)) {
+        resolvedCoords.push({ icao: st?.icao ?? code, lat: apt.lat, lon: apt.lon });
+      } else if (!seenMissing.has(code)) {
+        seenMissing.add(code);
+        missingStations.push(code);
+      }
+    }
+  } else {
+    for (const s of stations) {
+      const apt = s.airport;
+      if (apt && Number.isFinite(apt.lat) && Number.isFinite(apt.lon)) {
+        resolvedCoords.push({ icao: s.icao, lat: apt.lat, lon: apt.lon });
+      } else {
+        missingStations.push(s.icao);
+      }
     }
   }
 

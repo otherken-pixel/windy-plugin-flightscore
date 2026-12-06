@@ -145,3 +145,106 @@ export function evaluateBestRunwayWind(
     ...best,
   };
 }
+
+export interface RunwayEndWindComponent {
+  runwayEnd: string;
+  headingDeg: number;
+  headwindKt: number;
+  crosswindKt: number;
+  gustCrosswindKt: number | null;
+  lengthFt: number | null;
+  isLowestCrosswind: boolean;
+}
+
+/**
+ * Evaluate wind components (headwind/tailwind, steady crosswind, gust crosswind) for EVERY
+ * runway end so pilots can select their preferred/active runway instead of only seeing one.
+ */
+export function evaluateAllRunwayEnds(
+  runways: RunwayGeometry[],
+  wind: WindInput,
+): { available: true; ends: RunwayEndWindComponent[] } | { available: false; reason: string; ends: [] } {
+  if (!runways.length) return { available: false, reason: 'Runway geometry unavailable', ends: [] };
+  if (wind.speedKt == null) return { available: false, reason: 'Surface wind unavailable', ends: [] };
+
+  const rawEnds: Array<Omit<RunwayEndWindComponent, 'isLowestCrosswind'>> = [];
+
+  if (wind.speedKt === 0) {
+    for (const rwy of runways) {
+      const [end1, end2] = splitDesignator(rwy.designator);
+      if (rwy.hdg1 != null && Number.isFinite(rwy.hdg1)) {
+        rawEnds.push({
+          runwayEnd: end1,
+          headingDeg: normalizeHeading(rwy.hdg1),
+          headwindKt: 0,
+          crosswindKt: 0,
+          gustCrosswindKt: null,
+          lengthFt: rwy.lengthFt,
+        });
+      }
+      if (rwy.hdg2 != null && Number.isFinite(rwy.hdg2)) {
+        rawEnds.push({
+          runwayEnd: end2,
+          headingDeg: normalizeHeading(rwy.hdg2),
+          headwindKt: 0,
+          crosswindKt: 0,
+          gustCrosswindKt: null,
+          lengthFt: rwy.lengthFt,
+        });
+      }
+    }
+    if (!rawEnds.length) {
+      return { available: false, reason: 'Runway headings unavailable', ends: [] };
+    }
+    return {
+      available: true,
+      ends: rawEnds.map((e, i) => ({ ...e, isLowestCrosswind: i === 0 })),
+    };
+  }
+
+  if (wind.dirDeg === 'VRB' || wind.dirDeg == null) {
+    return { available: false, reason: 'Variable or missing wind direction', ends: [] };
+  }
+
+  for (const rwy of runways) {
+    const [end1, end2] = splitDesignator(rwy.designator);
+    const pairs: Array<{ end: string; hdg: number | null }> = [
+      { end: end1, hdg: rwy.hdg1 },
+      { end: end2, hdg: rwy.hdg2 },
+    ];
+    for (const { end, hdg } of pairs) {
+      if (hdg == null || !Number.isFinite(hdg)) continue;
+      const normHdg = normalizeHeading(hdg);
+      const rad = ((wind.dirDeg - normHdg) * Math.PI) / 180;
+      const headwindKt = Math.round(wind.speedKt * Math.cos(rad));
+      const crosswindKt = Math.round(Math.abs(wind.speedKt * Math.sin(rad)));
+      const gustCrosswindKt =
+        wind.gustKt != null ? Math.round(Math.abs(wind.gustKt * Math.sin(rad))) : null;
+      rawEnds.push({
+        runwayEnd: end,
+        headingDeg: normHdg,
+        headwindKt,
+        crosswindKt,
+        gustCrosswindKt,
+        lengthFt: rwy.lengthFt,
+      });
+    }
+  }
+
+  if (!rawEnds.length) {
+    return { available: false, reason: 'Runway headings unavailable', ends: [] };
+  }
+
+  // Sort headwind-aligned / lowest-crosswind runways first so the default selection is sensible.
+  rawEnds.sort((a, b) => {
+    if (a.crosswindKt !== b.crosswindKt) return a.crosswindKt - b.crosswindKt;
+    if (a.headwindKt !== b.headwindKt) return b.headwindKt - a.headwindKt;
+    return (b.lengthFt ?? 0) - (a.lengthFt ?? 0);
+  });
+
+  const bestKey = rawEnds[0].runwayEnd;
+  return {
+    available: true,
+    ends: rawEnds.map((e) => ({ ...e, isLowestCrosswind: e.runwayEnd === bestKey })),
+  };
+}

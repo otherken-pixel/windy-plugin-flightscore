@@ -41,7 +41,18 @@
     selectVfrBailoutAlternates,
     type QualifiedVfrAlternate,
   } from './lib/corridorAlternates';
+  import {
+    buildDepartureComparison,
+    checkMapVsPlanSync,
+    formatDepartureLocalAndUtc,
+    type DepartureComparisonResult,
+  } from './lib/departureCompare';
   import { evaluateDepartureWindow, type DepartureWindowSlot } from './lib/departureWindow';
+  import {
+    evaluateAllRunwayEnds,
+    extractMetarWind,
+    type RunwayEndWindComponent,
+  } from './lib/runwayWind';
   import {
     buildFaaCruiseLadder,
     checkCruiseAltHemisphericCompliance,
@@ -154,6 +165,16 @@
     WINDY_QUICK_OVERLAYS,
   } from './lib/windyLevels';
   import { resolvePointForecastModel } from './lib/windyPayload';
+
+  type PanelTab = 'route' | 'weather' | 'tools';
+  let activeTab: PanelTab = 'route';
+  let selectedStationIcao: string | null = null;
+  let selectedRunwayByIcao: Record<string, string> = {};
+  let compareEnabled = false;
+  let compareOffsetHours = 3;
+  let cachedLegMidForecasts: Array<{ legIndex: number; fcst: unknown }> = [];
+  let departureComparison: DepartureComparisonResult | null = null;
+  let windyLevelCode = String(store.get('level') ?? 'surface');
 
   let recentRoutes: SavedWindyRoute[] = loadRecentRoutes();
   const urlPrefill =
@@ -686,17 +707,22 @@
         ? `<span style="color:${isCheapest ? '#8ED48F' : '#EEEAE2'};font-weight:700;margin-left:3px;padding-left:4px;border-left:1px solid rgba(255,255,255,0.18);">${formatFuelPrice(fuelQuote.priceDollars)}</span>`
         : '';
 
+      const isSelectedPin = selectedStationIcao === st.icao.toUpperCase();
+      const pinShadow = isSelectedPin
+        ? '0 0 0 2px #9BBDEC, 0 2px 8px rgba(0,0,0,0.65)'
+        : '0 2px 6px rgba(0,0,0,0.45)';
+
       if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
         const icon = isFlyOver
           ? L.divIcon({
               className: 'fs-map-pin-wrap',
-              html: `<div style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;background:rgba(18,20,22,0.88);border:1px dashed #9BBDEC;color:#B7B3A8;font:700 10px/1.2 system-ui,sans-serif;white-space:nowrap;"><span>◇</span>${st.icao}</div>`,
+              html: `<div style="display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:4px;background:rgba(18,20,22,0.88);border:1px dashed #9BBDEC;color:#B7B3A8;font:700 10px/1.2 system-ui,sans-serif;white-space:nowrap;box-shadow:${pinShadow};"><span>◇</span>${st.icao}</div>`,
               iconSize: [64, 18],
               iconAnchor: [32, 9],
             })
           : L.divIcon({
               className: 'fs-map-pin-wrap',
-              html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(18,20,22,0.94);border:1.5px solid ${color};color:#EEEAE2;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 2px 6px rgba(0,0,0,0.45);"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}${priceSpan}</div>`,
+              html: `<div style="display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:rgba(18,20,22,0.94);border:1.5px solid ${color};color:#EEEAE2;font:700 11px/1.2 system-ui,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:${pinShadow};"><span style="width:7px;height:7px;border-radius:50%;background:${color};display:inline-block;"></span>${st.icao}${priceSpan}</div>`,
               iconSize: [fuelQuote ? 106 : 64, 22],
               iconAnchor: [fuelQuote ? 53 : 32, 11],
             });
@@ -1157,6 +1183,11 @@
 
       // Reject late / superseded responses before touching any state.
       if (!windTracker.isCurrent(windReq.seq, windReq.key)) return;
+
+      cachedLegMidForecasts = legMidForecasts.map((item) => ({
+        legIndex: item.leg.index,
+        fcst: item.fcst,
+      }));
 
       const samples = results.map((r) => r.sample);
       const courseDeg = computeTrueCourseDeg(
@@ -1931,12 +1962,6 @@
     store.set('overlay', id);
   }
 
-  function handlePanToStation(icao: string): void {
-    const st = weatherData?.stations.find((s) => s.icao === icao);
-    if (!st?.airport) return;
-    map.setView([st.airport.lat, st.airport.lon], 9);
-  }
-
   function handlePanToCoords(lat: number, lon: number): void {
     map.setView([lat, lon], 9);
   }
@@ -2016,7 +2041,56 @@
     }
   }
 
+  function getRunwayOptionsForStation(icao: string): {
+    available: boolean;
+    reason?: string;
+    ends: RunwayEndWindComponent[];
+    selected: RunwayEndWindComponent | null;
+  } {
+    const raw = weatherData?.stations.find((s) => s.icao.toUpperCase() === icao.toUpperCase());
+    if (!raw?.airport?.runways?.length) {
+      return { available: false, reason: 'Runway geometry unavailable', ends: [], selected: null };
+    }
+    const wind = extractMetarWind(raw.metar);
+    const res = evaluateAllRunwayEnds(raw.airport.runways, wind);
+    if (!res.available) {
+      return { available: false, reason: res.reason, ends: [], selected: null };
+    }
+    const chosenEnd = selectedRunwayByIcao[icao.toUpperCase()];
+    const selected = res.ends.find((e) => e.runwayEnd === chosenEnd) ?? res.ends[0] ?? null;
+    return { available: true, ends: res.ends, selected };
+  }
+
+  function handleSelectRunwayEnd(icao: string, runwayEnd: string): void {
+    selectedRunwayByIcao = { ...selectedRunwayByIcao, [icao.toUpperCase()]: runwayEnd };
+  }
+
+  function handleSyncMapToPlan(): void {
+    const lvl = altitudeFtToWindyLevel(cruiseAltFt);
+    store.set('level', lvl.code);
+    const etdIso = currentEtdIso();
+    if (etdIso && Number.isFinite(Date.parse(etdIso))) {
+      store.set('timestamp', Date.parse(etdIso));
+    }
+  }
+
+  function handleSelectCompareOptionOnMap(epochMs: number): void {
+    store.set('timestamp', epochMs);
+    const lvl = altitudeFtToWindyLevel(cruiseAltFt);
+    store.set('level', lvl.code);
+  }
+
+  function handlePanToStation(icao: string): void {
+    selectedStationIcao = icao.toUpperCase();
+    const st = weatherData?.stations.find((s) => s.icao.toUpperCase() === icao.toUpperCase());
+    if (st?.airport) {
+      map.setView([st.airport.lat, st.airport.lon], Math.max(8, map.getZoom()));
+    }
+    renderMapOverlay(false);
+  }
+
   const onLevelChange = (v: unknown) => {
+    if (typeof v === 'string' && v) windyLevelCode = v;
     windyLevel = formatWindyLevel(v);
   };
   const onTimestampChange = (v: unknown) => {
@@ -2129,6 +2203,46 @@
   });
 
   $: targetWindyLevel = altitudeFtToWindyLevel(cruiseAltFt);
+  $: depCoordForTz = weatherData?.stations[0]?.airport ?? null;
+  $: planEtdMsReactive = (() => {
+    if (!etdDateUtc || !etdTimeUtc) return null;
+    const ms = Date.parse(`${etdDateUtc}T${etdTimeUtc}:00Z`);
+    return Number.isFinite(ms) ? ms : null;
+  })();
+  $: planEtdDisplay =
+    planEtdMsReactive != null
+      ? formatDepartureLocalAndUtc(planEtdMsReactive, depCoordForTz?.lon, depCoordForTz?.lat)
+      : null;
+  $: mapVsPlanSync = checkMapVsPlanSync({
+    windyTimestampMs: windyTimestamp,
+    windyLevelCode,
+    planEtdMs: planEtdMsReactive,
+    planCruiseAltFt: cruiseAltFt,
+  });
+  $: departureComparison = (() => {
+    if (!compareEnabled || !weatherData || !navLog || planEtdMsReactive == null) return null;
+    const assembly = currentRouteAssembly();
+    if (!assembly.isComplete || assembly.coords.length < 2) return null;
+    return buildDepartureComparison({
+      optionALabel: 'Option A (Plan)',
+      optionAEtdMs: planEtdMsReactive,
+      optionBLabel: `Option B (+${compareOffsetHours}h)`,
+      optionBEtdMs: planEtdMsReactive + compareOffsetHours * 3_600_000,
+      coords: assembly.coords,
+      stations: weatherData.stations,
+      stationModelForecasts,
+      legMidForecasts: cachedLegMidForecasts,
+      tasKt,
+      gph,
+      usableFuelGal,
+      turnTimeMin,
+      stopEntries,
+      cruiseAltFt,
+      flightRules,
+      minimums,
+      totalDistNm,
+    });
+  })();
   $: faaRule = activeMagCourseDeg != null ? describeFaaHemisphericRule(flightRules, activeMagCourseDeg) : null;
   $: cruiseAltCheck =
     activeMagCourseDeg != null
@@ -2226,6 +2340,71 @@
     </button>
   </header>
 
+  <!-- Always-visible Pinned Top Summary -->
+  <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
+    <div class="fs-section-head">
+      <strong class="fs-mono fs-top-route">
+        {depInput.trim().toUpperCase() || '—'} → {destInput.trim().toUpperCase() || '—'}
+        {#if totalDistNm > 0}
+          <span class="fs-muted">· {totalDistNm} NM</span>
+        {/if}
+      </strong>
+      <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
+    </div>
+    {#if planEtdDisplay}
+      <p class="fs-mono fs-note">ETD: {planEtdDisplay.combined}</p>
+    {/if}
+    {#if assessment}
+      <div class="fs-band-pills">
+        <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+        <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
+      </div>
+    {/if}
+    {#if missingRouteStations.length}
+      <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
+    {:else if navLog?.hasNoWindEstimate}
+      <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
+    {/if}
+  </div>
+
+  {#if weatherData && mapVsPlanSync.anyDiffers && mapVsPlanSync.summary}
+    <div class="fs-mismatch-bar">
+      <span class="fs-mono fs-note">{mapVsPlanSync.summary}</span>
+      <button type="button" class="fs-chip fs-chip--active" on:click={handleSyncMapToPlan}>
+        Sync Map
+      </button>
+    </div>
+  {/if}
+
+  <!-- 3-View Navigation: Route · Weather · Tools -->
+  <nav class="fs-tabs" aria-label="FlightScore views">
+    <button
+      type="button"
+      class="fs-tab"
+      class:fs-tab--active={activeTab === 'route'}
+      on:click={() => (activeTab = 'route')}
+    >
+      Route
+    </button>
+    <button
+      type="button"
+      class="fs-tab"
+      class:fs-tab--active={activeTab === 'weather'}
+      on:click={() => (activeTab = 'weather')}
+    >
+      Weather
+    </button>
+    <button
+      type="button"
+      class="fs-tab"
+      class:fs-tab--active={activeTab === 'tools'}
+      on:click={() => (activeTab = 'tools')}
+    >
+      Tools
+    </button>
+  </nav>
+
+  {#if activeTab === 'tools'}
   <div class="fs-card fs-account-card">
     {#if !fsLinked}
       <div class="fs-section-head">
@@ -2381,7 +2560,9 @@
       {/if}
     </div>
   {/if}
+  {/if}
 
+  {#if activeTab === 'route'}
   <div class="fs-card">
     <div class="fs-route-row">
       <div class="fs-grow">
@@ -2719,6 +2900,96 @@
     </div>
   {/if}
 
+  {#if navLog && navLog.legs.length >= 1}
+    <div class="fs-card">
+      <div class="fs-section-head">
+        <span class="fs-label">Compare Two Departure Times</span>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={compareEnabled}
+          on:click={() => (compareEnabled = !compareEnabled)}
+        >
+          {compareEnabled ? 'Hide Compare' : 'Compare ETDs'}
+        </button>
+      </div>
+      {#if compareEnabled}
+        <div class="fs-row fs-wrap">
+          <span class="fs-note">Option B offset:</span>
+          {#each [2, 3, 6, 24] as hrs}
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={compareOffsetHours === hrs}
+              on:click={() => (compareOffsetHours = hrs)}
+            >
+              +{hrs}h
+            </button>
+          {/each}
+        </div>
+        {#if departureComparison}
+          <div class="fs-compare-grid">
+            <button
+              type="button"
+              class="fs-compare-col"
+              on:click={() => departureComparison && handleSelectCompareOptionOnMap(departureComparison.optionA.etdEpochMs)}
+            >
+              <strong class="fs-mono">{departureComparison.optionA.label}</strong>
+              <span class="fs-mono fs-note">{departureComparison.optionA.etdLocalAndUtc}</span>
+              <span class="fs-band-pill" data-band={departureComparison.optionA.band}>{departureComparison.optionA.band}</span>
+              <span class="fs-mono fs-note">
+                {Math.floor(departureComparison.optionA.totalFlightMin / 60)}h{String(departureComparison.optionA.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionA.totalFuelGal}g
+                {#if departureComparison.optionA.hasNoWindEstimate} (No-wind est.){/if}
+              </span>
+              {#if departureComparison.optionA.destGustCrosswindKt != null}
+                <span class="fs-mono fs-note">Dest G XW: {departureComparison.optionA.destGustCrosswindKt} kt</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="fs-compare-col"
+              on:click={() => departureComparison && handleSelectCompareOptionOnMap(departureComparison.optionB.etdEpochMs)}
+            >
+              <strong class="fs-mono">{departureComparison.optionB.label}</strong>
+              <span class="fs-mono fs-note">{departureComparison.optionB.etdLocalAndUtc}</span>
+              <span class="fs-band-pill" data-band={departureComparison.optionB.band}>{departureComparison.optionB.band}</span>
+              <span class="fs-mono fs-note">
+                {Math.floor(departureComparison.optionB.totalFlightMin / 60)}h{String(departureComparison.optionB.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionB.totalFuelGal}g
+                {#if departureComparison.optionB.hasNoWindEstimate} (No-wind est.){/if}
+              </span>
+              {#if departureComparison.optionB.destGustCrosswindKt != null}
+                <span class="fs-mono fs-note">Dest G XW: {departureComparison.optionB.destGustCrosswindKt} kt</span>
+              {/if}
+            </button>
+          </div>
+          {#if departureComparison.summaryNotes.length}
+            <div class="fs-compare-notes">
+              {#each departureComparison.summaryNotes as note}
+                <p class="fs-note fs-mono">• {note}</p>
+              {/each}
+            </div>
+          {/if}
+          {#each departureComparison.legDiffs as diff}
+            <div class="fs-compare-leg">
+              <div class="fs-section-head">
+                <strong class="fs-mono">{diff.routeLabel}</strong>
+                <span class="fs-mono fs-note">A {diff.a.etaLabel} vs B {diff.b.etaLabel}</span>
+              </div>
+              {#if diff.changes.length}
+                {#each diff.changes as ch}
+                  <p class="fs-note fs-mono">{ch}</p>
+                {/each}
+              {:else}
+                <p class="fs-note">No significant forecast differences on this leg.</p>
+              {/if}
+            </div>
+          {/each}
+          <p class="fs-note">Click Option A or Option B to jump Windy’s map to that departure time.</p>
+        {/if}
+      {/if}
+    </div>
+  {/if}
+
   {#if weatherData && totalDistNm > 0}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -2748,7 +3019,9 @@
       {/if}
     </div>
   {/if}
+  {/if}
 
+  {#if activeTab === 'weather'}
   {#if verticalProfile}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -2854,13 +3127,13 @@
           />
         {/each}
 
-        <!-- Station labels along X-axis -->
+        <!-- Station labels along X-axis (highlights selected station) -->
         {#each verticalProfile.stationTicks as tick}
           <text
             x={pxX(tick.distNm, verticalProfile.totalDistNm)}
             y={SVG_H - 5}
             text-anchor="middle"
-            fill="#cbd5e1"
+            fill={selectedStationIcao === tick.icao.toUpperCase() ? '#9BBDEC' : '#cbd5e1'}
             font-size="8"
             font-weight="700"
           >
@@ -3064,7 +3337,9 @@
       {/if}
     </div>
   {/if}
+  {/if}
 
+  {#if activeTab === 'tools'}
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sync')}>
@@ -3316,11 +3591,13 @@
       </div>
     {/if}
   </div>
+  {/if}
 
-  {#if assessment?.stations.length}
+  {#if activeTab === 'weather' && assessment?.stations.length}
     <div class="fs-stations">
       {#each assessment.stations as st}
-        <article class="fs-card fs-station">
+        {@const rwyOpts = getRunwayOptionsForStation(st.icao)}
+        <article class="fs-card fs-station" class:fs-station--selected={selectedStationIcao === st.icao.toUpperCase()}>
           <div class="fs-station-top">
             <div class="fs-band-pills">
               <button type="button" class="fs-station-link fs-mono" on:click={() => handlePanToStation(st.icao)}>
@@ -3347,15 +3624,33 @@
               Vis: {st.visibilitySm != null ? `${st.visibilitySm} SM` : st.sourceTier === 'MODEL' ? 'Model N/A' : 'Unk'} ·
               Wind: {st.windKt != null ? `${st.windKt}${st.gustKt ? `G${st.gustKt}` : ''} kt` : 'Unk'}
             </p>
-            {#if st.bestRunway.available}
-              <p class="fs-mono fs-note">
-                Best Rwy {st.bestRunway.runwayEnd}: HW {st.bestRunway.headwindKt} kt · XW {st.bestRunway.crosswindKt} kt
-                {#if st.bestRunway.gustCrosswindKt != null}
-                  (G {st.bestRunway.gustCrosswindKt} kt)
+            {#if rwyOpts.available && rwyOpts.selected}
+              <div class="fs-rwy-row">
+                <span class="fs-note">Runway wind components:</span>
+                <select
+                  aria-label={`Select runway for ${st.icao}`}
+                  class="fs-rwy-select fs-mono"
+                  value={rwyOpts.selected.runwayEnd}
+                  on:change={(e) => handleSelectRunwayEnd(st.icao, e.currentTarget.value)}
+                >
+                  {#each rwyOpts.ends as end}
+                    <option value={end.runwayEnd}>Rwy {end.runwayEnd}</option>
+                  {/each}
+                </select>
+              </div>
+              <p
+                class="fs-mono fs-note"
+                class:fs-warn={(rwyOpts.selected.gustCrosswindKt ?? rwyOpts.selected.crosswindKt) > minimums.maxCrosswindKt}
+              >
+                Rwy {rwyOpts.selected.runwayEnd}:
+                {rwyOpts.selected.headwindKt >= 0 ? `HW ${rwyOpts.selected.headwindKt}` : `TW ${Math.abs(rwyOpts.selected.headwindKt)}`} kt ·
+                XW {rwyOpts.selected.crosswindKt} kt
+                {#if rwyOpts.selected.gustCrosswindKt != null}
+                  · Gust XW {rwyOpts.selected.gustCrosswindKt} kt
                 {/if}
               </p>
-            {:else if st.bestRunway.reason}
-              <p class="fs-note">Runway wind: {st.bestRunway.reason}</p>
+            {:else if st.bestRunway.reason || rwyOpts.reason}
+              <p class="fs-note">Runway wind components: {st.bestRunway.reason ?? rwyOpts.reason}</p>
             {/if}
             {#if st.sourceTier === 'MODEL' && st.modelOutlook?.available}
               <p class="fs-mono fs-note" class:fs-warn={st.modelOutlook.fogRisk || st.modelOutlook.freezingPrecip || st.modelOutlook.convectiveRisk}>
@@ -3445,6 +3740,7 @@
     </div>
   {/if}
 
+  {#if activeTab === 'tools'}
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-link-btn" on:click={() => (showMinimums = !showMinimums)}>
@@ -3537,6 +3833,7 @@
   <a class="fs-cta" href={deepLinkHref} target="_blank" rel="noopener noreferrer">
     Open Full Briefing in FlightScore →
   </a>
+  {/if}
 </section>
 
 <style>
@@ -4165,5 +4462,109 @@
   }
   .fs-fuel-ok {
     color: var(--fs-low);
+  }
+  .fs-top-summary {
+    gap: 5px;
+    border-left: 3px solid var(--fs-border-strong);
+  }
+  .fs-top-summary[data-band='Low Risk'] {
+    border-left-color: var(--fs-low);
+  }
+  .fs-top-summary[data-band='Moderate Risk'] {
+    border-left-color: var(--fs-mod);
+  }
+  .fs-top-summary[data-band='High Risk'] {
+    border-left-color: var(--fs-high);
+  }
+  .fs-top-route {
+    font-size: 13px;
+    color: var(--fs-ink);
+  }
+  .fs-top-limiter {
+    flex: 1;
+    min-width: 0;
+  }
+  .fs-mismatch-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: var(--fs-tmod);
+    border: 1px solid rgba(232, 184, 78, 0.35);
+  }
+  .fs-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
+  }
+  .fs-tab {
+    border: none;
+    background: transparent;
+    color: var(--fs-ink2);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .fs-tab--active {
+    background: var(--fs-card-high);
+    color: var(--fs-ink);
+  }
+  .fs-compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .fs-compare-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 8px;
+    border-radius: 10px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
+    color: var(--fs-ink);
+    cursor: pointer;
+    text-align: left;
+  }
+  .fs-compare-col:hover {
+    border-color: var(--fs-blue);
+  }
+  .fs-compare-notes,
+  .fs-compare-leg {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
+  }
+  .fs-station--selected {
+    border-color: var(--fs-blue);
+    box-shadow: 0 0 0 1px var(--fs-blue);
+  }
+  .fs-rwy-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .fs-rwy-select {
+    background: var(--fs-sunk);
+    color: var(--fs-ink);
+    border: 1px solid var(--fs-border-strong);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 700;
   }
 </style>

@@ -3490,9 +3490,9 @@
       {/if}
       {#if missingRouteStations.length}
         <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
-      {:else if navLog && navLog.windUnavailableCount > 0}
+      {:else if totalDistNm > 0 && navLog && navLog.windUnavailableCount > 0}
         <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
-      {:else if navLog?.hasNoWindEstimate}
+      {:else if totalDistNm > 0 && navLog?.hasNoWindEstimate}
         <p class="fs-note">Loading upper winds…</p>
       {/if}
     </div>
@@ -4206,7 +4206,129 @@
   {/if}
 
   {#if activeTab === 'review'}
-  {#if navLog && navLog.legs.length === 1}
+  <div class="fs-card">
+    <div class="fs-section-head">
+      <span class="fs-label">Simulate Flight &amp; Map Layers</span>
+      <div class="fs-band-pills">
+        <button
+          type="button"
+          class="fs-chip"
+          title="Step back 15 min"
+          disabled={!weatherData || totalDistNm <= 0}
+          on:click={() => handleStepSim(-15)}
+        >
+          -15m
+        </button>
+        <button
+          type="button"
+          class={simPlaying ? 'fs-stop-btn' : 'fs-chip'}
+          disabled={!weatherData || totalDistNm <= 0}
+          on:click={handleToggleSimPlay}
+        >
+          {simPlaying ? '■ Stop playback' : '▶ Play Flight'}
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          title="Step forward 15 min"
+          disabled={!weatherData || totalDistNm <= 0}
+          on:click={() => handleStepSim(15)}
+        >
+          +15m
+        </button>
+        {#if simStep || simProgressPct > 0}
+          <button type="button" class="fs-chip" title="Reset playback to planned ETD" on:click={handleResetSimToPlan}>
+            Reset to plan
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if weatherData && totalDistNm > 0}
+      <input
+        class="fs-slider"
+        type="range"
+        min="0"
+        max="100"
+        step="5"
+        value={simProgressPct}
+        on:input={(e) => {
+          simPlaying = false;
+          playback.scrubTo(Number(e.currentTarget.value), (pct) => updateSimAtProgress(pct));
+        }}
+      />
+      {#if simStep}
+        <p class="fs-note fs-mono">
+          +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM rem{#if simStep.groundspeedKt != null} · {simStep.groundspeedKt}kt GS{#if simStep.windStatus === 'valid' && simStep.tailwindKt != null} ({simStep.tailwindKt >= 0 ? `+${simStep.tailwindKt}` : simStep.tailwindKt}kt){:else if simStep.windStatus === 'unavailable'} (Wind unavailable · No-wind estimate){:else if simStep.isNoWindEstimate} (No-wind estimate){/if}{/if}
+        </p>
+      {:else}
+        <p class="fs-note">Press Play or scrub while switching Windy layers below (explicit click only).</p>
+      {/if}
+    {:else}
+      <p class="fs-note">
+        Local flight — add a waypoint or different destination in Plan to animate a route. Map layers &amp; ETD sync work below.
+      </p>
+    {/if}
+
+    <div class="fs-sim-layers">
+      <p class="fs-note fs-mono">
+        Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(11, 16)}Z
+      </p>
+      <div class="fs-row fs-wrap">
+        {#each WINDY_QUICK_OVERLAYS as ov}
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={windyOverlay === ov.id}
+            on:click={() => handleSelectOverlay(ov.id)}
+          >
+            {ov.label}
+          </button>
+        {/each}
+        <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
+          Sync Alt ({targetWindyLevel.code})
+        </button>
+        <button type="button" class="fs-chip" on:click={handleSyncEtd}>
+          Jump to ETD
+        </button>
+        <button type="button" class="fs-chip" on:click={handleFitRoute}>
+          Fit Route
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={showCirrusAscs}
+          disabled={cirrusAscLoading}
+          on:click={handleToggleCirrusAscs}
+        >
+          {#if cirrusAscLoading}
+            Loading ASCs…
+          {:else if showCirrusAscs}
+            Cirrus ASCs ({visibleCirrusAscCount})
+          {:else}
+            Cirrus ASCs
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={showFuelPrices}
+          disabled={fuelLoading}
+          on:click={handleToggleFuelPrices}
+        >
+          {#if fuelLoading}
+            Loading Fuel…
+          {:else if showFuelPrices}
+            Fuel Prices ({fuelType})
+          {:else}
+            Fuel Prices
+          {/if}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  {#if navLog && navLog.legs.length === 1 && totalDistNm > 0}
     {@const directLeg = navLog.legs[0]}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -4641,78 +4763,6 @@
     </div>
   {/if}
 
-  {#if weatherData && totalDistNm > 0}
-    <div class="fs-card">
-      <div class="fs-section-head">
-        <span class="fs-label">Simulate Flight &amp; Map Layers</span>
-        <div class="fs-band-pills">
-          <button type="button" class="fs-chip" title="Step back 15 min" on:click={() => handleStepSim(-15)}>
-            -15m
-          </button>
-          <button
-            type="button"
-            class={simPlaying ? 'fs-stop-btn' : 'fs-chip'}
-            on:click={handleToggleSimPlay}
-          >
-            {simPlaying ? '■ Stop playback' : '▶ Play Flight'}
-          </button>
-          <button type="button" class="fs-chip" title="Step forward 15 min" on:click={() => handleStepSim(15)}>
-            +15m
-          </button>
-          {#if simStep || simProgressPct > 0}
-            <button type="button" class="fs-chip" title="Reset playback to planned ETD" on:click={handleResetSimToPlan}>
-              Reset to plan
-            </button>
-          {/if}
-        </div>
-      </div>
-      <input
-        class="fs-slider"
-        type="range"
-        min="0"
-        max="100"
-        step="5"
-        value={simProgressPct}
-        on:input={(e) => {
-          simPlaying = false;
-          playback.scrubTo(Number(e.currentTarget.value), (pct) => updateSimAtProgress(pct));
-        }}
-      />
-      {#if simStep}
-        <p class="fs-note fs-mono">
-          +{simStep.elapsedMin}m · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z · {simStep.remainingNm} NM rem{#if simStep.groundspeedKt != null} · {simStep.groundspeedKt}kt GS{#if simStep.windStatus === 'valid' && simStep.tailwindKt != null} ({simStep.tailwindKt >= 0 ? `+${simStep.tailwindKt}` : simStep.tailwindKt}kt){:else if simStep.windStatus === 'unavailable'} (Wind unavailable · No-wind estimate){:else if simStep.isNoWindEstimate} (No-wind estimate){/if}{/if}
-        </p>
-      {:else}
-        <p class="fs-note">Press Play or scrub while switching Windy layers below (explicit click only).</p>
-      {/if}
-      <div class="fs-sim-layers">
-        <p class="fs-note fs-mono">
-          Map: {windyOverlay} · {windyLevel} · {new Date(windyTimestamp).toISOString().slice(11, 16)}Z
-        </p>
-        <div class="fs-row fs-wrap">
-          {#each WINDY_QUICK_OVERLAYS as ov}
-            <button
-              type="button"
-              class="fs-chip"
-              class:fs-chip--active={windyOverlay === ov.id}
-              on:click={() => handleSelectOverlay(ov.id)}
-            >
-              {ov.label}
-            </button>
-          {/each}
-          <button type="button" class="fs-chip" on:click={handleSyncAltitude}>
-            Sync Alt ({targetWindyLevel.code})
-          </button>
-          <button type="button" class="fs-chip" on:click={handleSyncEtd}>
-            Jump to ETD
-          </button>
-          <button type="button" class="fs-chip" on:click={handleFitRoute}>
-            Fit Route
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
   {/if}
 
   {#if activeTab === 'review'}

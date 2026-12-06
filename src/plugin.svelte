@@ -3401,12 +3401,18 @@
         </div>
         {#if assessment.modelAdvisories.length}
           <div class="fs-model-advisory" role="note" aria-label="Windy model advisory">
-            <span class="fs-model-advisory-tag">Model advisory · not used for risk band</span>
-            <ul class="fs-model-advisory-list">
-              {#each assessment.modelAdvisories as advisory}
-                <li class="fs-note fs-warn">{advisory}</li>
-              {/each}
-            </ul>
+            <span class="fs-model-advisory-tag">
+              Model advisory ({assessment.modelAdvisories.length}) · not used for risk band
+            </span>
+            <!-- Scrollable regions must be keyboard-focusable (axe: scrollable-region-focusable). -->
+            <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+            <div class="fs-model-advisory-scroll" role="region" tabindex="0" aria-label="Model advisories">
+              <ul class="fs-model-advisory-list">
+                {#each assessment.modelAdvisories as advisory}
+                  <li class="fs-note fs-warn">{advisory}</li>
+                {/each}
+              </ul>
+            </div>
           </div>
         {/if}
         {#if assessment.coverageIssues.length}
@@ -5981,8 +5987,15 @@
     letter-spacing: 0.3px;
     text-transform: uppercase;
   }
+  /* Bounded: the advisory box sits in the sticky route header and must not cover the pane. */
+  .fs-model-advisory-scroll {
+    margin-top: 4px;
+    max-height: 4.5em;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
   .fs-model-advisory-list {
-    margin: 4px 0 0;
+    margin: 0;
     padding-left: 16px;
   }
   .fs-note {

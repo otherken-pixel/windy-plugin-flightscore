@@ -96,6 +96,17 @@
     type RouteWeatherResponse,
   } from './lib/flightScoreApi';
   import { buildFlightSimStep, type FlightSimStep } from './lib/flightSimulation';
+  import {
+    buildProbeSummaryText,
+    createInitialProbeState,
+    evaluateProbeFixQuality,
+    isLiveBetaFlagEnabled,
+    recordProbeFix,
+    recordProbeViewport,
+    recordProbeVisibility,
+    toProbeFixSample,
+    type LivePlatformProbeState,
+  } from './lib/livePlatformProbe';
   import { PlaybackController } from './lib/playbackController';
   import {
     compareModelSnapshots,
@@ -290,6 +301,15 @@
   let wpSearchResults: NavSearchHit[] = [];
   let wpSearchDone = false;
   let pendingSavedFlightImport: SavedFlightItem | null = null;
+
+  // Stage 0 (Gate 1) Live Flight Platform Probe — strictly behind opt-in flag, memory-only GPS
+  let showLiveBetaProbe = isLiveBetaFlagEnabled();
+  let probeState: LivePlatformProbeState = createInitialProbeState();
+  let probeWatchId: number | null = null;
+  let probeAgeTicker: ReturnType<typeof setInterval> | null = null;
+  let probeNowMs = Date.now();
+  let probeCancelRunning = false;
+  let probeCopyFeedback: string | null = null;
   let showHazardsOnMap = true;
   let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
@@ -472,8 +492,181 @@
   function stopSimulation(): void {
     const wasPlaying = simPlaying || playback.isPlaying;
     playback.stop();
+    const mapAny = map as unknown as { stop?: () => void };
+    if (typeof mapAny.stop === 'function') {
+      try {
+        mapAny.stop();
+      } catch {
+        /* ignore */
+      }
+    }
     simPlaying = false;
     if (wasPlaying) renderMapOverlay(false);
+  }
+
+  function stopProbeWatch(): void {
+    if (probeWatchId != null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(probeWatchId);
+      } catch {
+        /* ignore */
+      }
+      probeWatchId = null;
+    }
+    if (probeAgeTicker != null) {
+      clearInterval(probeAgeTicker);
+      probeAgeTicker = null;
+    }
+    probeState = { ...probeState, watching: false };
+  }
+
+  function handleStartGpsProbe(): void {
+    stopProbeWatch();
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      probeState = {
+        ...probeState,
+        permission: 'unsupported',
+        watching: false,
+        lastError: 'navigator.geolocation is unavailable in this host.',
+      };
+      return;
+    }
+    probeState = { ...probeState, watching: true, lastError: null };
+    probeNowMs = Date.now();
+    probeAgeTicker = setInterval(() => {
+      probeNowMs = Date.now();
+    }, 1000);
+    probeWatchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const now = Date.now();
+        probeNowMs = now;
+        const sample = toProbeFixSample(pos, now);
+        probeState = recordProbeFix(probeState, sample, now);
+      },
+      (err) => {
+        const isDenied = err.code === 1;
+        probeState = {
+          ...probeState,
+          permission: isDenied ? 'denied' : probeState.permission,
+          lastError: `Code ${err.code}: ${err.message || 'Location error'}`,
+        };
+        if (isDenied) stopProbeWatch();
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 },
+    );
+  }
+
+  function handleRunCameraCancelTest(): void {
+    if (probeCancelRunning) return;
+    probeCancelRunning = true;
+    const mapAny = map as unknown as {
+      stop?: () => void;
+      getCenter?: () => { lat: number; lng: number };
+      getZoom?: () => number;
+    };
+    const hadMapStop = typeof mapAny.stop === 'function';
+    const origTs = windyTimestamp;
+    const testCtrl = new PlaybackController();
+    let stopped = false;
+    let postStopTicks = 0;
+
+    testCtrl.start({
+      startPct: 0,
+      stepPct: 10,
+      intervalMs: 120,
+      onFrame: (pct) => {
+        if (stopped) {
+          postStopTicks += 1;
+          return;
+        }
+        try {
+          store.set('timestamp', origTs + pct * 60_000);
+        } catch {
+          /* ignore */
+        }
+      },
+    });
+
+    if (typeof mapAny.getCenter === 'function' && typeof mapAny.getZoom === 'function') {
+      try {
+        const c = mapAny.getCenter();
+        map.setView([c.lat + 0.02, c.lng + 0.02], mapAny.getZoom());
+      } catch {
+        /* ignore */
+      }
+    }
+
+    setTimeout(() => {
+      stopped = true;
+      testCtrl.stop();
+      if (hadMapStop) {
+        try {
+          mapAny.stop?.();
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        store.set('timestamp', origTs);
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => {
+        probeState = {
+          ...probeState,
+          cameraCancelResult: {
+            ranAtIso: new Date().toISOString(),
+            cancelledCleanly: postStopTicks === 0 && !testCtrl.isPlaying,
+            postStopTicks,
+            hadMapStop,
+            note:
+              postStopTicks === 0
+                ? 'Zero post-stop ticks; timeline restored.'
+                : `Detected ${postStopTicks} late tick(s) after stop.`,
+          },
+        };
+        probeCancelRunning = false;
+      }, 1500);
+    }, 300);
+  }
+
+  async function handleCopyProbeReport(): Promise<void> {
+    const text = buildProbeSummaryText(probeState, {
+      pluginVersion: config.version,
+      nowMs: Date.now(),
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight : undefined,
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : undefined,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      probeCopyFeedback = 'Gate 1 report copied (coords redacted).';
+    } catch {
+      probeCopyFeedback = 'Clipboard blocked — view stats above.';
+    }
+    setTimeout(() => {
+      probeCopyFeedback = null;
+    }, 3500);
+  }
+
+  function onProbeViewportResize(): void {
+    if (typeof window === 'undefined') return;
+    probeState = recordProbeViewport(probeState, window.innerWidth, window.innerHeight);
+  }
+
+  function onProbeVisibilityChange(): void {
+    const vis = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 'hidden' : 'visible';
+    probeState = recordProbeVisibility(probeState, vis);
+    if (vis === 'hidden') {
+      stopSimulation();
+    } else {
+      probeNowMs = Date.now();
+    }
+  }
+
+  function onProbePageHide(): void {
+    probeState = recordProbeVisibility(probeState, 'pagehide');
+    stopSimulation();
   }
 
   function handleResetSimToPlan(): void {
@@ -2744,12 +2937,22 @@
     return { count: priced.length, cheapest: { icao: best.apt.icao, price: best.quote.priceDollars } };
   })();
 
+  $: probeFixEval = evaluateProbeFixQuality(probeState.lastFix, probeNowMs);
+
   onMount(() => {
     store.on('level', onLevelChange);
     store.on('timestamp', onTimestampChange);
     store.on('overlay', onOverlayChange);
     store.on('product', onProductChange);
     singleclick.on(config.name, onMapSingleClick);
+    if (typeof window !== 'undefined') {
+      probeState = recordProbeViewport(probeState, window.innerWidth, window.innerHeight);
+      window.addEventListener('resize', onProbeViewportResize);
+      window.addEventListener('pagehide', onProbePageHide);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onProbeVisibilityChange);
+    }
     if (urlPrefill?.dep && urlPrefill?.dest) {
       void refreshWeather();
     }
@@ -2774,6 +2977,14 @@
 
   onDestroy(() => {
     playback.dispose();
+    stopProbeWatch();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', onProbeViewportResize);
+      window.removeEventListener('pagehide', onProbePageHide);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onProbeVisibilityChange);
+    }
     if (cleanupPopupListener) cleanupPopupListener();
     store.off('level', onLevelChange);
     store.off('timestamp', onTimestampChange);
@@ -4811,6 +5022,80 @@
       <strong>Preflight reminder (FAA AC 91-92):</strong> Windy is a weather exploration preview—not a complete briefing or filing tool. Complete and refresh your full official preflight briefing (NOTAMs, airspace/TFRs, aircraft performance, fuel, alternates, and weight &amp; balance) before departure. Opening a draft does not save or file a flight plan.
     </p>
   </div>
+
+  <!-- Stage 0 (Gate 1) Flag-Gated Platform Probe -->
+  <div class="fs-card">
+    <div class="fs-section-head">
+      <button
+        type="button"
+        class="fs-collapse-btn"
+        on:click={() => (showLiveBetaProbe = !showLiveBetaProbe)}
+      >
+        {showLiveBetaProbe ? '▾' : '▸'} Live Beta · Gate 1 Platform Probe
+      </button>
+      <span class="fs-wp-badge">Flag-gated</span>
+    </div>
+    {#if showLiveBetaProbe}
+      <p class="fs-note">
+        Hardware validation only (iPad mini / iPhone Duo). GPS stays strictly in memory on-device — never uploaded or persisted.
+      </p>
+      <div class="fs-row fs-wrap">
+        {#if !probeState.watching}
+          <button type="button" class="fs-btn fs-btn--primary fs-touch-44" on:click={handleStartGpsProbe}>
+            Start GPS Probe
+          </button>
+        {:else}
+          <button type="button" class="fs-stop-btn fs-touch-44" on:click={stopProbeWatch}>
+            ■ Stop GPS Probe
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="fs-btn fs-touch-44"
+          disabled={probeCancelRunning}
+          on:click={handleRunCameraCancelTest}
+        >
+          {probeCancelRunning ? 'Testing cancel…' : 'Test Camera & Timeline Cancel'}
+        </button>
+        <button type="button" class="fs-chip fs-touch-44" on:click={handleCopyProbeReport}>
+          Copy Gate 1 Report
+        </button>
+      </div>
+      {#if probeCopyFeedback}
+        <p class="fs-note fs-mono">{probeCopyFeedback}</p>
+      {/if}
+      <div class="fs-wp-drawer">
+        <p class="fs-mono fs-note">
+          <strong>Status:</strong> {probeFixEval.quality.toUpperCase()} · {probeFixEval.reason}
+        </p>
+        <p class="fs-mono fs-note">
+          Permission: {probeState.permission} · Fixes: {probeState.fixCount} ({probeState.acceptedFixCount} live ≤10s/≤100m, {probeState.rejectedFixCount} rejected)
+        </p>
+        {#if probeState.lastFix}
+          <p class="fs-mono fs-note">
+            Speed: {probeState.lastFix.speedKt != null ? `${probeState.lastFix.speedKt} kt` : 'n/a'} ·
+            Hdg: {probeState.lastFix.headingDeg != null ? `${String(probeState.lastFix.headingDeg).padStart(3, '0')}°` : 'n/a'} ·
+            Acc range: {probeState.bestAccuracyM != null ? `±${probeState.bestAccuracyM}m` : 'n/a'}–{probeState.worstAccuracyM != null ? `±${probeState.worstAccuracyM}m` : 'n/a'}
+          </p>
+        {/if}
+        <p class="fs-mono fs-note">
+          Viewport events: {probeState.viewportEvents.length}
+          {#if probeState.viewportEvents.length}
+            ({probeState.viewportEvents[probeState.viewportEvents.length - 1].width}×{probeState.viewportEvents[probeState.viewportEvents.length - 1].height} {probeState.viewportEvents[probeState.viewportEvents.length - 1].orientation})
+          {/if}
+          · Visibility events: {probeState.visibilityEvents.length}
+        </p>
+        {#if probeState.cameraCancelResult}
+          <p class="fs-mono fs-note" class:fs-warn={!probeState.cameraCancelResult.cancelledCleanly}>
+            Cancel test: {probeState.cameraCancelResult.cancelledCleanly ? 'PASS' : 'FAIL'} · {probeState.cameraCancelResult.note} (map.stop: {probeState.cameraCancelResult.hadMapStop ? 'yes' : 'no'})
+          </p>
+        {/if}
+        {#if probeState.lastError}
+          <p class="fs-note fs-warn" role="alert">{probeState.lastError}</p>
+        {/if}
+      </div>
+    {/if}
+  </div>
   {/if}
 </section>
 
@@ -5735,5 +6020,8 @@
     width: 84px;
     padding: 2px 6px;
     font-size: 11px;
+  }
+  .fs-touch-44 {
+    min-height: 44px;
   }
 </style>

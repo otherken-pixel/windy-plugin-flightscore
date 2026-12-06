@@ -29,6 +29,15 @@
     type WindyStationFuel,
   } from './lib/cirrusAndFuel';
   import {
+    createErrorFeed,
+    createIdleCorridorFeeds,
+    createLoadingFeed,
+    formatFeedCountLabel,
+    formatFeedShortTime,
+    resolveHazardFeedsFromResponse,
+    type CorridorFeedsState,
+  } from './lib/corridorFeeds';
+  import {
     selectVfrBailoutAlternates,
     type QualifiedVfrAlternate,
   } from './lib/corridorAlternates';
@@ -99,8 +108,10 @@
     type SavedWindyRoute,
   } from './lib/recentRoutes';
   import {
+    assembleRouteCoords,
     computeCorridorBbox,
     summarizeRouteLegs,
+    type AssembledRouteResult,
     type RouteCoordPoint,
   } from './lib/routeGeo';
   import {
@@ -262,6 +273,8 @@
   let loading = false;
   let routeFetchSeq = 0;
   let errorMsg: string | null = null;
+  let missingRouteStations: string[] = [];
+  let corridorFeeds: CorridorFeedsState = createIdleCorridorFeeds();
   let copyFeedback: string | null = null;
 
   let weatherData: RouteWeatherResponse | null = null;
@@ -347,25 +360,15 @@
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
 
-  function currentRouteCoords(): RouteCoordPoint[] {
-    if (!weatherData) return [];
-    const aptCoords = weatherData.stations
-      .filter((s) => s.airport != null)
-      .map((s) => ({ icao: s.icao, lat: s.airport!.lat, lon: s.airport!.lon }));
-    if (!customWaypoints.length || aptCoords.length < 2) return aptCoords;
-    // Merge custom lat/lon waypoints (from synced FlightScore trips) between dep and arr
-    const merged: RouteCoordPoint[] = [aptCoords[0]];
-    const intermediate = aptCoords.slice(1, -1);
-    for (let i = 0; i <= intermediate.length; i++) {
-      for (const cw of customWaypoints) {
-        if (cw.afterIcaoIndex === i) {
-          merged.push({ icao: cw.icao, lat: cw.lat, lon: cw.lon });
-        }
-      }
-      if (i < intermediate.length) merged.push(intermediate[i]);
+  function currentRouteAssembly(): AssembledRouteResult {
+    if (!weatherData) {
+      return { coords: [], resolvedCoords: [], missingStations: [], isComplete: false };
     }
-    merged.push(aptCoords[aptCoords.length - 1]);
-    return merged;
+    return assembleRouteCoords(weatherData.stations, customWaypoints);
+  }
+
+  function currentRouteCoords(): RouteCoordPoint[] {
+    return currentRouteAssembly().coords;
   }
 
   function clearSimMarker(): void {
@@ -1105,15 +1108,19 @@
                       () => null,
                     ),
                 ),
-              getElevation(pt.lat, pt.lon).catch(() => 0),
+              getElevation(pt.lat, pt.lon).catch(() => null),
             ]);
             const elevMeters =
-              typeof elevRaw === 'number'
+              typeof elevRaw === 'number' && Number.isFinite(elevRaw)
                 ? elevRaw
-                : elevRaw && typeof elevRaw === 'object' && typeof elevRaw.data === 'number'
+                : elevRaw &&
+                    typeof elevRaw === 'object' &&
+                    typeof elevRaw.data === 'number' &&
+                    Number.isFinite(elevRaw.data)
                   ? elevRaw.data
-                  : 0;
-            const terrainFt = Math.max(0, Math.round(elevMeters * 3.28084));
+                  : null;
+            const terrainFt =
+              elevMeters != null ? Math.max(0, Math.round(elevMeters * 3.28084)) : null;
             const col = parseWindyProfileColumn(fcst, ptTargetMs, terrainFt);
             return {
               fcst,
@@ -1124,6 +1131,7 @@
                 lon: pt.lon,
                 terrainFt,
                 freezingLevelFt: col.freezingLevelFt,
+                freezingLevelStatus: col.freezingLevelStatus,
                 cloudBaseFt: col.cloudBaseFt,
                 cloudTopFt: col.cloudTopFt,
               } satisfies ProfileSamplePoint,
@@ -1269,7 +1277,13 @@
       const maxFeatureAlt = Math.max(
         14000,
         cruiseAltFt + 3000,
-        ...samples.map((s) => Math.max(s.terrainFt + 2000, s.freezingLevelFt ?? 0, s.cloudTopFt ?? 0)),
+        ...samples.map((s) =>
+          Math.max(
+            s.terrainFt != null ? s.terrainFt + 2000 : 0,
+            s.freezingLevelFt ?? 0,
+            s.cloudTopFt ?? s.cloudBaseFt ?? 0,
+          ),
+        ),
         ...projectedPireps.map((p) => p.altFt + 1500),
       );
 
@@ -1313,10 +1327,45 @@
       return;
     }
     syncStopEntriesFromInput();
-    const coords = currentRouteCoords();
-    const { totalNm } = summarizeRouteLegs(coords);
+    const assembly = currentRouteAssembly();
+    missingRouteStations = assembly.missingStations;
+    const coords = assembly.coords;
     const etdIso = currentEtdIso();
     const etdMs = etdIso ? Date.parse(etdIso) : Date.now();
+
+    if (!assembly.isComplete) {
+      // Withhold trip totals (distance, ETA, fuel, NavLog, vertical profile) when any waypoint is missing!
+      totalDistNm = 0;
+      navLog = null;
+      altitudeOptions = [];
+      sweetSpot = null;
+      verticalProfile = null;
+      vfrAlternates = [];
+      assessment = evaluateRoutePreview(
+        weatherData.stations,
+        0,
+        flightRules,
+        minimums,
+        etdIso,
+        cruiseAltFt,
+        stationModelForecasts,
+        Date.now(),
+      );
+      windowSlots = evaluateDepartureWindow(
+        weatherData.stations,
+        flightRules,
+        minimums,
+        Date.now(),
+        12,
+        2,
+        stationModelForecasts,
+        etdMs,
+      );
+      renderMapOverlay(false);
+      return;
+    }
+
+    const { totalNm } = summarizeRouteLegs(coords);
     totalDistNm = totalNm;
     if (focusedLegIndex != null && focusedLegIndex >= coords.length - 1) {
       focusedLegIndex = null;
@@ -1427,24 +1476,16 @@
 
       const bbox = computeCorridorBbox(coords, 1.0);
       if (bbox) {
-        void fetchCorridorHazards(bbox)
-          .then((haz) => {
-            if (seq !== routeFetchSeq || !haz) return;
-            hazardsData = haz;
-            if (verticalProfile && shouldShowLivePirepsAndSigmets()) {
-              const profileCoords = currentRouteCoords();
-              verticalProfile = {
-                ...verticalProfile,
-                pireps: projectPirepsOntoProfile(profileCoords, haz.pireps ?? []),
-              };
-            }
-            renderMapOverlay(false);
-          })
-          .catch(() => {});
-
+        corridorFeeds = {
+          tfr: createLoadingFeed(),
+          pirep: createLoadingFeed(),
+          sigmet: createLoadingFeed(),
+          alternates: createLoadingFeed(),
+        };
+        void loadCorridorHazardsForBbox(bbox, seq);
         void fetchCorridorAlternates(bbox)
           .then((alts) => {
-            if (seq !== routeFetchSeq || !alts) return;
+            if (seq !== routeFetchSeq) return;
             rawAlternateCandidates = alts.alternates ?? [];
             vfrAlternates = selectVfrBailoutAlternates({
               candidates: rawAlternateCandidates,
@@ -1452,12 +1493,31 @@
               excludeIcaos: currentRouteCodes(),
               minimums,
             });
+            corridorFeeds = {
+              ...corridorFeeds,
+              alternates: {
+                status: 'ok',
+                count: vfrAlternates.length,
+                fetchedAt: alts.fetchedAt,
+                error: null,
+              },
+            };
             renderMapOverlay(false);
             if (showFuelPrices) {
               void refreshFuelPrices();
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (seq !== routeFetchSeq) return;
+            corridorFeeds = {
+              ...corridorFeeds,
+              alternates: createErrorFeed(
+                err instanceof Error ? err.message : 'Alternates feed unavailable',
+              ),
+            };
+          });
+      } else {
+        corridorFeeds = createIdleCorridorFeeds();
       }
     } catch (err) {
       if (seq === routeFetchSeq) {
@@ -1468,6 +1528,49 @@
         loading = false;
       }
     }
+  }
+
+  async function loadCorridorHazardsForBbox(
+    bbox: { minLat: number; minLon: number; maxLat: number; maxLon: number },
+    seq: number,
+  ): Promise<void> {
+    corridorFeeds = {
+      ...corridorFeeds,
+      tfr: createLoadingFeed(),
+      pirep: createLoadingFeed(),
+      sigmet: createLoadingFeed(),
+    };
+    try {
+      const haz = await fetchCorridorHazards(bbox);
+      if (seq !== routeFetchSeq) return;
+      hazardsData = haz;
+      const resolved = resolveHazardFeedsFromResponse(haz);
+      corridorFeeds = { ...corridorFeeds, ...resolved };
+      if (verticalProfile && shouldShowLivePirepsAndSigmets()) {
+        const profileCoords = currentRouteCoords();
+        verticalProfile = {
+          ...verticalProfile,
+          pireps: projectPirepsOntoProfile(profileCoords, haz.pireps ?? []),
+        };
+      }
+      renderMapOverlay(false);
+    } catch (err) {
+      if (seq !== routeFetchSeq) return;
+      hazardsData = null;
+      const resolved = resolveHazardFeedsFromResponse(
+        null,
+        err instanceof Error ? err.message : 'Corridor hazards feed unavailable',
+      );
+      corridorFeeds = { ...corridorFeeds, ...resolved };
+      renderMapOverlay(false);
+    }
+  }
+
+  function handleRetryCorridorHazards(): void {
+    const coords = currentRouteCoords();
+    const bbox = computeCorridorBbox(coords, 1.0);
+    if (!bbox) return;
+    void loadCorridorHazardsForBbox(bbox, routeFetchSeq);
   }
 
   function handleSelectLegFocus(idx: number | null): void {
@@ -1946,31 +2049,73 @@
   const pxY = (altFt: number, maxAlt: number) =>
     SVG_H - PAD_B - (Math.min(maxAlt, Math.max(0, altFt)) / Math.max(1000, maxAlt)) * (SVG_H - PAD_T - PAD_B);
 
-  $: terrainPoints = verticalProfile
-    ? [
-        `${PAD_L},${SVG_H - PAD_B}`,
-        ...verticalProfile.samples.map(
-          (s) => `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.terrainFt, verticalProfile!.maxAltFt).toFixed(1)}`,
-        ),
-        `${SVG_W - PAD_R},${SVG_H - PAD_B}`,
-      ].join(' ')
-    : '';
+  $: terrainPolygons = (() => {
+    if (!verticalProfile) return [] as string[];
+    const polys: string[] = [];
+    let seg: ProfileSamplePoint[] = [];
+    const flush = () => {
+      if (seg.length >= 2) {
+        const firstX = pxX(seg[0].distNm, verticalProfile!.totalDistNm).toFixed(1);
+        const lastX = pxX(seg[seg.length - 1].distNm, verticalProfile!.totalDistNm).toFixed(1);
+        const pts = [
+          `${firstX},${SVG_H - PAD_B}`,
+          ...seg.map(
+            (s) =>
+              `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.terrainFt!, verticalProfile!.maxAltFt).toFixed(1)}`,
+          ),
+          `${lastX},${SVG_H - PAD_B}`,
+        ].join(' ');
+        polys.push(pts);
+      }
+      seg = [];
+    };
+    for (const s of verticalProfile.samples) {
+      if (s.terrainFt != null) seg.push(s);
+      else flush();
+    }
+    flush();
+    return polys;
+  })();
 
-  $: freezingPoints = verticalProfile
-    ? verticalProfile.samples
-        .filter((s) => s.freezingLevelFt != null)
-        .map(
-          (s) => `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.freezingLevelFt!, verticalProfile!.maxAltFt).toFixed(1)}`,
-        )
-        .join(' ')
-    : '';
+  $: hasTerrainGap = Boolean(verticalProfile?.samples.some((s) => s.terrainFt == null));
+
+  $: freezingPolylines = (() => {
+    if (!verticalProfile) return [] as string[];
+    const lines: string[] = [];
+    let seg: ProfileSamplePoint[] = [];
+    const flush = () => {
+      if (seg.length >= 2) {
+        lines.push(
+          seg
+            .map(
+              (s) =>
+                `${pxX(s.distNm, verticalProfile!.totalDistNm).toFixed(1)},${pxY(s.freezingLevelFt!, verticalProfile!.maxAltFt).toFixed(1)}`,
+            )
+            .join(' '),
+        );
+      }
+      seg = [];
+    };
+    for (const s of verticalProfile.samples) {
+      if (s.freezingLevelFt != null) seg.push(s);
+      else flush();
+    }
+    flush();
+    return lines;
+  })();
+
+  $: hasUnverifiedFreezing = Boolean(
+    verticalProfile?.samples.some(
+      (s) => s.freezingLevelStatus === 'above-sampled' || s.freezingLevelStatus === 'unavailable',
+    ),
+  );
 
   $: cruiseTrackPoints = verticalProfile && verticalProfile.samples.length >= 2
     ? [
-        `${PAD_L},${pxY(verticalProfile.samples[0].terrainFt, verticalProfile.maxAltFt).toFixed(1)}`,
+        `${PAD_L},${pxY(verticalProfile.samples[0].terrainFt ?? 0, verticalProfile.maxAltFt).toFixed(1)}`,
         `${pxX(verticalProfile.totalDistNm * 0.12, verticalProfile.totalDistNm).toFixed(1)},${pxY(verticalProfile.cruiseAltFt, verticalProfile.maxAltFt).toFixed(1)}`,
         `${pxX(verticalProfile.totalDistNm * 0.88, verticalProfile.totalDistNm).toFixed(1)},${pxY(verticalProfile.cruiseAltFt, verticalProfile.maxAltFt).toFixed(1)}`,
-        `${SVG_W - PAD_R},${pxY(verticalProfile.samples[verticalProfile.samples.length - 1].terrainFt, verticalProfile.maxAltFt).toFixed(1)}`,
+        `${SVG_W - PAD_R},${pxY(verticalProfile.samples[verticalProfile.samples.length - 1].terrainFt ?? 0, verticalProfile.maxAltFt).toFixed(1)}`,
       ].join(' ')
     : '';
 
@@ -2426,6 +2571,15 @@
     <div class="fs-card fs-error" role="alert">{errorMsg}</div>
   {/if}
 
+  {#if missingRouteStations.length}
+    <div class="fs-card fs-error" role="alert">
+      <strong>Route incomplete — missing coordinates for {missingRouteStations.join(', ')}</strong>
+      <p class="fs-note">
+        Trip distance, ETA, fuel totals, and vertical profile are withheld until all waypoints resolve. Check spelling or remove the missing waypoint.
+      </p>
+    </div>
+  {/if}
+
   {#if assessment}
     <div class="fs-card fs-band-card" data-band={assessment.band}>
       <div class="fs-band-header">
@@ -2633,7 +2787,7 @@
           {/if}
         {/each}
 
-        <!-- Cloud bands -->
+        <!-- Cloud layers (only draw top band when forecast explicitly supplies cloudTopFt; otherwise draw ceiling line only) -->
         {#each verticalProfile.samples as s}
           {#if s.cloudBaseFt != null && s.cloudTopFt != null}
             <rect
@@ -2644,22 +2798,34 @@
               rx="3"
               fill="rgba(238,234,226,0.16)"
             />
+          {:else if s.cloudBaseFt != null}
+            <line
+              x1={pxX(s.distNm, verticalProfile.totalDistNm) - 14}
+              y1={pxY(s.cloudBaseFt, verticalProfile.maxAltFt)}
+              x2={pxX(s.distNm, verticalProfile.totalDistNm) + 14}
+              y2={pxY(s.cloudBaseFt, verticalProfile.maxAltFt)}
+              stroke="rgba(238,234,226,0.55)"
+              stroke-width="1.5"
+              stroke-dasharray="3 2"
+            />
           {/if}
         {/each}
 
-        <!-- Terrain silhouette -->
-        <polygon points={terrainPoints} fill="#232930" stroke="#4E545C" stroke-width="1" />
+        <!-- Segmented terrain silhouette (visibly breaks where elevation data is missing) -->
+        {#each terrainPolygons as polyPts}
+          <polygon points={polyPts} fill="#232930" stroke="#4E545C" stroke-width="1" />
+        {/each}
 
-        <!-- 0°C Freezing level -->
-        {#if freezingPoints}
+        <!-- Segmented 0°C Freezing level (breaks where freezing level is unverified/missing) -->
+        {#each freezingPolylines as frzPts}
           <polyline
-            points={freezingPoints}
+            points={frzPts}
             fill="none"
             stroke="#9BBDEC"
             stroke-width="1.4"
             stroke-dasharray="4 3"
           />
-        {/if}
+        {/each}
 
         <!-- Planned cruise track -->
         {#if cruiseTrackPoints}
@@ -2703,8 +2869,14 @@
         {/each}
       </svg>
       <p class="fs-note">
-        White: Cruise ({formatFlightLevelOrFt(cruiseAltFt)}) · Dashed blue: 0°C · Gray: Clouds/Terrain · Click dot to read PIREP ({verticalProfile.pireps.length})
+        White: Cruise ({formatFlightLevelOrFt(cruiseAltFt)}) · Dashed blue: 0°C · Gray: Cloud base/Terrain · Click dot to read PIREP ({verticalProfile.pireps.length})
       </p>
+      {#if hasTerrainGap}
+        <p class="fs-note fs-warn">Terrain gaps indicate missing elevation data along parts of the route.</p>
+      {/if}
+      {#if hasUnverifiedFreezing}
+        <p class="fs-note">0°C freezing level unverified where outside the sampled temperature range.</p>
+      {/if}
       {#if profileClickStatus}
         <p class="fs-note fs-mono">{profileClickStatus}</p>
       {/if}
@@ -2748,65 +2920,7 @@
     </div>
   {/if}
 
-  {#if sweetSpot && sweetSpot.slots.length}
-    <div class="fs-card">
-      <div class="fs-section-head">
-        <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('sweetSpot')}>
-          {openSections.sweetSpot ? '▾' : '▸'} Sweet Spot ({sweetSpot.slots[0]?.dateLabel ?? 'Time × Alt'})
-        </button>
-        <button
-          type="button"
-          class="fs-chip"
-          class:fs-chip--active={altitudeBand !== 'standard'}
-          on:click={handleToggleTurboBand}
-        >
-          {faaRule
-            ? altitudeBand === 'flightLevels' && flightRules === 'IFR'
-              ? faaRule.flightLevelsLabel
-              : altitudeBand === 'turbo'
-                ? faaRule.turboLabel
-                : faaRule.standardLabel
-            : altitudeBand === 'flightLevels' && flightRules === 'IFR'
-              ? 'Flight Levels (FL190–FL310)'
-              : altitudeBand === 'turbo'
-                ? 'Turbo/O2 (11k–17k)'
-                : 'Standard (5k–11k)'}
-        </button>
-      </div>
-      {#if openSections.sweetSpot}
-        <div class="fs-matrix">
-          <div class="fs-matrix-row fs-matrix-head">
-            <span>Alt</span>
-            {#each sweetSpot.slots as sl}
-              <span class="fs-mono fs-matrix-colhead">
-                <span>{sl.labelZ}</span>
-                <span class="fs-matrix-src">
-                  {sl.sourceKind === 'MODEL' ? 'MDL' : sl.sourceKind === 'PROXY_TAF' ? '~TAF' : sl.sourceKind === 'TAF' ? 'TAF' : '—'}
-                </span>
-              </span>
-            {/each}
-          </div>
-          {#each sweetSpot.altitudes as altFt, r}
-            <div class="fs-matrix-row">
-              <span class="fs-mono fs-matrix-alt">{formatAltShort(altFt)}</span>
-              {#each sweetSpot.cells[r] as cell}
-                <button
-                  type="button"
-                  class="fs-matrix-cell"
-                  data-band={cell.band}
-                  title={`${cell.dateLabel} ${cell.labelZ} (${cell.sourceKind}) @ ${cell.altitudeFt} ft: ${cell.band}${cell.tailwindKt != null ? ` (${cell.tailwindKt >= 0 ? '+' : ''}${cell.tailwindKt} kt)` : ''}${cell.icingCaution ? ' · near/above 0°C' : ''}`}
-                  on:click={() => handleSelectSweetSpotCell(cell)}
-                >
-                  {cell.isSweetSpot ? '★' : cell.icingCaution ? '❄' : '•'}
-                </button>
-              {/each}
-            </div>
-          {/each}
-        </div>
-        <p class="fs-note">TAF = on-field · ~TAF = nearby proxy · MDL = Windy model outlook</p>
-      {/if}
-    </div>
-  {:else if windowSlots.length}
+  {#if windowSlots.length}
     <div class="fs-card">
       <div class="fs-section-head">
         <span class="fs-label">Departure Window (click hour to sync Windy)</span>
@@ -2817,7 +2931,7 @@
             type="button"
             class="fs-slot"
             data-band={slot.band}
-            title={`${slot.labelZ}: ${slot.band} — ${slot.limiter}`}
+            title={`${slot.labelZ} (${slot.sourceKind}): ${slot.band} — ${slot.limiter}`}
             on:click={() => handleSelectWindowSlot(slot)}
           >
             <span class="fs-mono fs-slot-hr">{slot.labelZ}</span>
@@ -2825,6 +2939,7 @@
           </button>
         {/each}
       </div>
+      <p class="fs-note">Departure timing and altitude winds are shown separately; combined Sweet Spot star is disabled.</p>
     </div>
   {/if}
 
@@ -2863,14 +2978,30 @@
     </div>
   {/if}
 
-  {#if hazardsData || vfrAlternates.length}
+  {#if weatherData && (corridorFeeds.tfr.status !== 'idle' || corridorFeeds.pirep.status !== 'idle' || corridorFeeds.sigmet.status !== 'idle' || corridorFeeds.alternates.status !== 'idle')}
     <div class="fs-card">
       <div class="fs-section-head">
         <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('corridor')}>
-          {openSections.corridor ? '▾' : '▸'} Corridor · {hazardsData?.tfrs?.length ?? 0} TFR · {hazardsData?.pireps.length ?? 0} PIREP · {hazardsData?.sigmets.length ?? 0} SIGMET · {vfrAlternates.length} Alt
+          {openSections.corridor ? '▾' : '▸'} Corridor · {formatFeedCountLabel('TFR', corridorFeeds.tfr)} · {formatFeedCountLabel('PIREP', corridorFeeds.pirep)} · {formatFeedCountLabel('SIGMET', corridorFeeds.sigmet)} · {formatFeedCountLabel('Alt', corridorFeeds.alternates)}
         </button>
       </div>
       {#if openSections.corridor}
+        <div class="fs-row fs-wrap">
+          <span class="fs-note fs-mono" class:fs-warn={corridorFeeds.tfr.status === 'error'}>
+            TFR: {corridorFeeds.tfr.status === 'ok' ? `${corridorFeeds.tfr.count} (${formatFeedShortTime(corridorFeeds.tfr.fetchedAt)})` : corridorFeeds.tfr.status === 'error' ? 'Unavailable' : 'Loading…'}
+          </span>
+          <span class="fs-note fs-mono" class:fs-warn={corridorFeeds.pirep.status === 'error'}>
+            PIREP: {corridorFeeds.pirep.status === 'ok' ? `${corridorFeeds.pirep.count} (${formatFeedShortTime(corridorFeeds.pirep.fetchedAt)})` : corridorFeeds.pirep.status === 'error' ? 'Unavailable' : 'Loading…'}
+          </span>
+          <span class="fs-note fs-mono" class:fs-warn={corridorFeeds.sigmet.status === 'error'}>
+            SIGMET: {corridorFeeds.sigmet.status === 'ok' ? `${corridorFeeds.sigmet.count} (${formatFeedShortTime(corridorFeeds.sigmet.fetchedAt)})` : corridorFeeds.sigmet.status === 'error' ? 'Unavailable' : 'Loading…'}
+          </span>
+          {#if corridorFeeds.tfr.status === 'error' || corridorFeeds.pirep.status === 'error' || corridorFeeds.sigmet.status === 'error'}
+            <button type="button" class="fs-chip fs-chip--active" on:click={handleRetryCorridorHazards}>
+              Retry Hazards
+            </button>
+          {/if}
+        </div>
         <div class="fs-row fs-wrap">
           <button type="button" class="fs-chip" class:fs-chip--active={showHazardsOnMap} on:click={handleToggleHazards}>
             {showHazardsOnMap ? 'Hazards On Map' : 'Hazards Hidden'}

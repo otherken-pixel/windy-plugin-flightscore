@@ -282,7 +282,16 @@ export function buildMultiLegNavLog(params: {
     let stopTypeAfter: StopType | null = null;
     if (isIntermediateStop) {
       const codeUp = b.icao.toUpperCase();
-      if (params.stopEntries) {
+      if (b.isCoordinateWaypoint) {
+        // Imported coordinate waypoints ALWAYS default to Fly-Over unless explicitly overridden by a stopEntry
+        const matched = params.stopEntries ? stopQueueByCode.get(codeUp)?.shift() : undefined;
+        if (matched) {
+          toStopId = matched.id;
+          stopTypeAfter = matched.type;
+        } else {
+          stopTypeAfter = 'fly-over';
+        }
+      } else if (params.stopEntries) {
         const matched = stopQueueByCode.get(codeUp)?.shift();
         if (matched) {
           toStopId = matched.id;

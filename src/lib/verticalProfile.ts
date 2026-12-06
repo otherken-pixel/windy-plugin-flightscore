@@ -9,13 +9,18 @@ import type { CorridorPirep } from './flightScoreApi';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
 import { findNearestTimestampIndex, unwrapWindyForecastData } from './windyPayload';
 
+export type FreezingLevelStatus = 'verified' | 'below-surface' | 'above-sampled' | 'unavailable';
+
 export interface ProfileSamplePoint {
   distNm: number;
   lat: number;
   lon: number;
-  terrainFt: number;
+  /** Terrain elevation in ft MSL, or `null` when elevation lookup failed/missing. */
+  terrainFt: number | null;
   freezingLevelFt: number | null;
+  freezingLevelStatus: FreezingLevelStatus;
   cloudBaseFt: number | null;
+  /** Cloud top in ft MSL ONLY when supplied by forecast data (`null` when not supplied). */
   cloudTopFt: number | null;
 }
 
@@ -92,15 +97,32 @@ export function sampleRoutePoints(
   return { points, totalDistNm: Math.round(totalDistNm), stationTicks };
 }
 
-/** Extract freezing level (0°C / 273.15 K) and cloud band from Windy's client-side point forecast. */
+/**
+ * Extract freezing level (0°C / 273.15 K) and cloud levels from Windy's client-side point forecast.
+ *
+ * Honesty / fail-closed invariants:
+ * - Never extrapolate a freezing level above the sampled temperature column; mark `'above-sampled'` instead.
+ * - Never fabricate a cloud top (e.g. `cbase + 3000`) when no cloud top is supplied by the forecast.
+ * - Never treat a missing elevation lookup as 0 ft.
+ */
 export function parseWindyProfileColumn(
   forecastData: unknown,
   targetEpochMs: number,
-  terrainFt: number,
-): { freezingLevelFt: number | null; cloudBaseFt: number | null; cloudTopFt: number | null } {
+  terrainFt: number | null,
+): {
+  freezingLevelFt: number | null;
+  freezingLevelStatus: FreezingLevelStatus;
+  cloudBaseFt: number | null;
+  cloudTopFt: number | null;
+} {
   const unwrapped = unwrapWindyForecastData(forecastData);
   if (!unwrapped) {
-    return { freezingLevelFt: null, cloudBaseFt: null, cloudTopFt: null };
+    return {
+      freezingLevelFt: null,
+      freezingLevelStatus: 'unavailable',
+      cloudBaseFt: null,
+      cloudTopFt: null,
+    };
   }
   const { data, timestampsMs } = unwrapped;
   const { idx } = findNearestTimestampIndex(timestampsMs, targetEpochMs);
@@ -115,16 +137,22 @@ export function parseWindyProfileColumn(
     if (raw == null) continue;
     const val = Number(raw);
     if (!Number.isFinite(val)) continue;
+    if (lvl.altFt === 0 && terrainFt == null) {
+      // Skip surface-altitude anchoring when terrain elevation itself is missing.
+      continue;
+    }
     readings.push({
-      altFt: lvl.altFt === 0 ? terrainFt : lvl.altFt,
+      altFt: lvl.altFt === 0 ? (terrainFt ?? 0) : lvl.altFt,
       tempC: toC(val),
     });
   }
 
   let freezingLevelFt: number | null = null;
+  let freezingLevelStatus: FreezingLevelStatus = 'unavailable';
   if (readings.length) {
     if (readings[0].tempC <= 0) {
       freezingLevelFt = Math.round(readings[0].altFt);
+      freezingLevelStatus = 'below-surface';
     } else {
       for (let i = 0; i < readings.length - 1; i++) {
         const a = readings[i];
@@ -132,36 +160,33 @@ export function parseWindyProfileColumn(
         if (a.tempC > 0 && b.tempC <= 0 && a.tempC !== b.tempC) {
           const frac = a.tempC / (a.tempC - b.tempC);
           freezingLevelFt = Math.round(a.altFt + (b.altFt - a.altFt) * frac);
+          freezingLevelStatus = 'verified';
           break;
         }
       }
       if (freezingLevelFt == null) {
-        const sfc = readings[0];
-        freezingLevelFt = Math.round(sfc.altFt + (sfc.tempC / 2) * 1000);
+        // All sampled levels are above 0°C — do NOT extrapolate outside sampled range.
+        freezingLevelStatus = 'above-sampled';
       }
     }
   }
 
-  // Cloud base (meters AGL/MSL in Windy `cbase` or low/mid cloud percentage fallback).
+  // Cloud base (meters MSL/AGL in Windy `cbase`); cloud top ONLY when explicitly supplied.
   let cloudBaseFt: number | null = null;
   let cloudTopFt: number | null = null;
   const cbaseArr = data['cbase-surface'] ?? data.cbase;
   if (Array.isArray(cbaseArr) && Number.isFinite(Number(cbaseArr[idx])) && Number(cbaseArr[idx]) > 0) {
     cloudBaseFt = Math.round(Number(cbaseArr[idx]) * 3.28084);
-    cloudTopFt = cloudBaseFt + 3000;
-  } else {
-    const lc = Array.isArray(data['lclouds-surface']) ? Number(data['lclouds-surface'][idx]) : 0;
-    const mc = Array.isArray(data['mclouds-surface']) ? Number(data['mclouds-surface'][idx]) : 0;
-    if (Number.isFinite(lc) && lc >= 45) {
-      cloudBaseFt = Math.round(terrainFt + 2500);
-      cloudTopFt = Math.round(terrainFt + 6500);
-    } else if (Number.isFinite(mc) && mc >= 45) {
-      cloudBaseFt = 8000;
-      cloudTopFt = 13000;
+  }
+  const ctopArr = data['ctop-surface'] ?? data.ctop;
+  if (Array.isArray(ctopArr) && Number.isFinite(Number(ctopArr[idx])) && Number(ctopArr[idx]) > 0) {
+    const topFt = Math.round(Number(ctopArr[idx]) * 3.28084);
+    if (cloudBaseFt == null || topFt > cloudBaseFt) {
+      cloudTopFt = topFt;
     }
   }
 
-  return { freezingLevelFt, cloudBaseFt, cloudTopFt };
+  return { freezingLevelFt, freezingLevelStatus, cloudBaseFt, cloudTopFt };
 }
 
 /** Project corridor PIREPs within `maxOffsetNm` of the route onto along-track distance & altitude. */

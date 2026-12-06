@@ -58,32 +58,21 @@ export function buildSweetSpotMatrix(params: {
     altByFt.set(row.altitudeFt, row);
   }
 
-  let bestScore = -Infinity;
-  let bestPos: { r: number; c: number } | null = null;
-
-  const cells: SweetSpotCell[][] = altitudes.map((altFt, r) => {
+  // Sweet Spot star ranking is intentionally disabled until each cell evaluates
+  // time-specific winds valid for that departure slot and route (never award a star
+  // from a single reused wind value or missing wind data).
+  const cells: SweetSpotCell[][] = altitudes.map((altFt) => {
     const windRow = altByFt.get(altFt);
     const levelCode = windRow?.levelCode ?? altitudeFtToWindyLevel(altFt).code;
     const icingCaution =
       params.freezingLevelFt != null && altFt >= params.freezingLevelFt - 500;
 
-    return slots.map((slot, c) => {
+    return slots.map((slot) => {
       let band: PreviewBandLabel = slot.band;
       if (icingCaution && band === 'Low Risk') {
         band = 'Moderate Risk';
       }
       const tailwindKt = windRow ? windRow.tailwindKt : null;
-
-      // Rank candidate cells to star the best combined time × altitude slot.
-      const bandWeight =
-        band === 'Low Risk' ? 100 : band === 'Moderate Risk' ? 50 : band === 'High Risk' ? 0 : -50;
-      const windBonus = tailwindKt ?? 0;
-      const icePenalty = icingCaution ? -25 : 0;
-      const score = bandWeight + windBonus + icePenalty;
-      if (band !== 'Unavailable' && band !== 'High Risk' && score > bestScore) {
-        bestScore = score;
-        bestPos = { r, c };
-      }
 
       return {
         epochMs: slot.epochMs,
@@ -100,11 +89,6 @@ export function buildSweetSpotMatrix(params: {
       };
     });
   });
-
-  if (bestPos) {
-    const { r, c } = bestPos as { r: number; c: number };
-    cells[r][c].isSweetSpot = true;
-  }
 
   return { altitudes, slots, cells };
 }

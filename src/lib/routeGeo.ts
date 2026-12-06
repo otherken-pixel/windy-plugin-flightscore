@@ -4,6 +4,82 @@ export interface RouteCoordPoint {
   icao: string;
   lat: number;
   lon: number;
+  /** True for imported GPS/coordinate waypoints (default to Fly-Over, never silently reset fuel). */
+  isCoordinateWaypoint?: boolean;
+}
+
+export interface AssembledRouteResult {
+  /** Resolved coordinates ONLY when `isComplete === true` (empty when any requested station is missing). */
+  coords: RouteCoordPoint[];
+  /** Stations that resolved valid coordinates (used for individual station display even when incomplete). */
+  resolvedCoords: RouteCoordPoint[];
+  /** Requested station codes that lacked valid coordinates. */
+  missingStations: string[];
+  /** True only when every requested station resolved valid lat/lon coordinates. */
+  isComplete: boolean;
+}
+
+/**
+ * Assemble a complete route from fetched stations + optional custom coordinate waypoints.
+ * Never silently drops a missing waypoint and bridges the remaining stations.
+ */
+export function assembleRouteCoords(
+  stations: ReadonlyArray<{ icao: string; airport?: { lat: number; lon: number } | null }>,
+  customWaypoints: ReadonlyArray<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [],
+): AssembledRouteResult {
+  const resolvedCoords: RouteCoordPoint[] = [];
+  const missingStations: string[] = [];
+
+  for (const s of stations) {
+    const apt = s.airport;
+    if (apt && Number.isFinite(apt.lat) && Number.isFinite(apt.lon)) {
+      resolvedCoords.push({ icao: s.icao, lat: apt.lat, lon: apt.lon });
+    } else {
+      missingStations.push(s.icao);
+    }
+  }
+
+  if (missingStations.length > 0) {
+    return {
+      coords: [],
+      resolvedCoords,
+      missingStations,
+      isComplete: false,
+    };
+  }
+
+  if (!customWaypoints.length || resolvedCoords.length < 2) {
+    return {
+      coords: resolvedCoords,
+      resolvedCoords,
+      missingStations: [],
+      isComplete: true,
+    };
+  }
+
+  const merged: RouteCoordPoint[] = [resolvedCoords[0]];
+  const intermediate = resolvedCoords.slice(1, -1);
+  for (let i = 0; i <= intermediate.length; i++) {
+    for (const cw of customWaypoints) {
+      if (cw.afterIcaoIndex === i && Number.isFinite(cw.lat) && Number.isFinite(cw.lon)) {
+        merged.push({
+          icao: cw.icao,
+          lat: cw.lat,
+          lon: cw.lon,
+          isCoordinateWaypoint: true,
+        });
+      }
+    }
+    if (i < intermediate.length) merged.push(intermediate[i]);
+  }
+  merged.push(resolvedCoords[resolvedCoords.length - 1]);
+
+  return {
+    coords: merged,
+    resolvedCoords: merged,
+    missingStations: [],
+    isComplete: true,
+  };
 }
 
 export interface RouteLegSummary {

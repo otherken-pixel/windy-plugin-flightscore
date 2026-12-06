@@ -180,6 +180,9 @@
   let selectedRunwayByIcao: Record<string, string> = {};
   let compareEnabled = false;
   let compareOffsetHours = 3;
+  let compareCustomEtdTime = '';
+  let handoffSubsetAck = false;
+  let lastHandoffSignature = '';
   let cachedLegMidForecasts: Array<{ legIndex: number; fcst: unknown }> = [];
   let departureComparison: DepartureComparisonResult | null = null;
   let windyLevelCode = String(store.get('level') ?? 'surface');
@@ -1088,6 +1091,12 @@
           stationModelForecasts,
           Date.now(),
           navLog.stationEtasIso,
+          navLog.occurrences.map((o) => ({
+            occurrenceId: o.occurrenceId,
+            icao: o.icao,
+            etaIso: o.etaIso,
+            roleLabel: o.roleLabel,
+          })),
         );
         windowSlots = evaluateDepartureWindow(
           weatherData.stations,
@@ -1098,6 +1107,11 @@
           2,
           stationModelForecasts,
           targetMs,
+          navLog.occurrences.map((o) => ({
+            occurrenceId: o.occurrenceId,
+            icao: o.icao,
+            offsetFromEtdMin: o.offsetFromEtdMin,
+          })),
         );
         renderMapOverlay(false);
       }
@@ -1456,6 +1470,12 @@
       stationModelForecasts,
       Date.now(),
       navLog.stationEtasIso,
+      navLog.occurrences.map((o) => ({
+        occurrenceId: o.occurrenceId,
+        icao: o.icao,
+        etaIso: o.etaIso,
+        roleLabel: o.roleLabel,
+      })),
     );
     windowSlots = evaluateDepartureWindow(
       weatherData.stations,
@@ -1466,6 +1486,11 @@
       2,
       stationModelForecasts,
       etdMs,
+      navLog.occurrences.map((o) => ({
+        occurrenceId: o.occurrenceId,
+        icao: o.icao,
+        offsetFromEtdMin: o.offsetFromEtdMin,
+      })),
     );
     if (altitudeOptions.length) {
       sweetSpot = buildSweetSpotMatrix({
@@ -2125,28 +2150,104 @@
     }
   }
 
-  function getRunwayOptionsForStation(icao: string): {
-    available: boolean;
-    reason?: string;
+  function getRunwayBasisRowsForStation(st: RoutePreviewAssessment['stations'][number]): {
     ends: RunwayEndWindComponent[];
-    selected: RunwayEndWindComponent | null;
+    selectedEnd: string | null;
+    observed: {
+      available: boolean;
+      reason?: string;
+      component: RunwayEndWindComponent | null;
+      sourceLabel: string;
+      validIso: string | null;
+      gustMissing: boolean;
+    } | null;
+    forecast: {
+      available: boolean;
+      reason?: string;
+      component: RunwayEndWindComponent | null;
+      sourceLabel: string;
+      validIso: string | null;
+      gustMissing: boolean;
+    } | null;
   } {
-    const raw = weatherData?.stations.find((s) => s.icao.toUpperCase() === icao.toUpperCase());
-    if (!raw?.airport?.runways?.length) {
-      return { available: false, reason: 'Runway geometry unavailable', ends: [], selected: null };
+    const raw = weatherData?.stations.find((s) => s.icao.toUpperCase() === st.icao.toUpperCase());
+    const runways = raw?.airport?.runways ?? [];
+    if (!runways.length) {
+      return { ends: [], selectedEnd: null, observed: null, forecast: null };
     }
-    const wind = extractMetarWind(raw.metar);
-    const res = evaluateAllRunwayEnds(raw.airport.runways, wind);
-    if (!res.available) {
-      return { available: false, reason: res.reason, ends: [], selected: null };
-    }
-    const chosenEnd = selectedRunwayByIcao[icao.toUpperCase()];
-    const selected = res.ends.find((e) => e.runwayEnd === chosenEnd) ?? res.ends[0] ?? null;
-    return { available: true, ends: res.ends, selected };
+    const chosenEnd = selectedRunwayByIcao[st.icao.toUpperCase()] ?? null;
+
+    const evalBasis = (basis: typeof st.observedRunwayWind) => {
+      if (!basis) return null;
+      const res = evaluateAllRunwayEnds(runways, {
+        dirDeg: basis.isVariable ? 'VRB' : basis.dirDeg,
+        speedKt: basis.speedKt,
+        gustKt: basis.gustKt,
+      });
+      if (!res.available) {
+        return {
+          available: false,
+          reason: res.reason,
+          component: null,
+          ends: [] as RunwayEndWindComponent[],
+          sourceLabel: basis.sourceLabel,
+          validIso: basis.validIso,
+          gustMissing: basis.gustKt == null,
+        };
+      }
+      const comp = res.ends.find((e) => e.runwayEnd === chosenEnd) ?? res.ends[0] ?? null;
+      return {
+        available: true,
+        component: comp,
+        ends: res.ends,
+        sourceLabel: basis.sourceLabel,
+        validIso: basis.validIso,
+        gustMissing: basis.gustKt == null,
+      };
+    };
+
+    const obs = evalBasis(st.observedRunwayWind);
+    const fcst = evalBasis(st.forecastRunwayWind);
+    const ends = (fcst?.ends.length ? fcst.ends : obs?.ends) ?? [];
+    const selectedEnd =
+      ends.find((e) => e.runwayEnd === chosenEnd)?.runwayEnd ?? ends[0]?.runwayEnd ?? null;
+
+    return {
+      ends,
+      selectedEnd,
+      observed: obs
+        ? {
+            available: obs.available,
+            reason: obs.reason,
+            component: obs.component,
+            sourceLabel: obs.sourceLabel,
+            validIso: obs.validIso,
+            gustMissing: obs.gustMissing,
+          }
+        : null,
+      forecast: fcst
+        ? {
+            available: fcst.available,
+            reason: fcst.reason,
+            component: fcst.component,
+            sourceLabel: fcst.sourceLabel,
+            validIso: fcst.validIso,
+            gustMissing: fcst.gustMissing,
+          }
+        : null,
+    };
   }
 
   function handleSelectRunwayEnd(icao: string, runwayEnd: string): void {
     selectedRunwayByIcao = { ...selectedRunwayByIcao, [icao.toUpperCase()]: runwayEnd };
+  }
+
+  function handleAdoptCompareDeparture(epochMs: number): void {
+    setEtdFromEpochMs(epochMs);
+    store.set('timestamp', epochMs);
+    const lvl = altitudeFtToWindyLevel(cruiseAltFt);
+    store.set('level', lvl.code);
+    recomputeAssessment(false);
   }
 
   function handleSyncMapToPlan(): void {
@@ -2291,6 +2392,7 @@
     dest: destInput,
     stops: parseStopsList(),
     stopEntries,
+    customWaypoints,
     altFt: cruiseAltFt,
     etdIso: currentEtdIso(),
     etdDisplay: planEtdDisplay?.combined ?? null,
@@ -2298,7 +2400,17 @@
     tasKt,
     gph,
     usableFuelGal,
+    isStale: routeInputsDirty,
+    isRouteIncomplete: missingRouteStations.length > 0,
   });
+
+  $: {
+    const sig = `${handoffPreview.routeInWindy}|${handoffPreview.draftCanReceive}|${handoffPreview.differences.join(';')}`;
+    if (sig !== lastHandoffSignature) {
+      lastHandoffSignature = sig;
+      handoffSubsetAck = false;
+    }
+  }
 
   $: targetWindyLevel = altitudeFtToWindyLevel(cruiseAltFt);
   $: depCoordForTz = weatherData?.stations[0]?.airport ?? null;
@@ -2321,11 +2433,22 @@
     if (!compareEnabled || !weatherData || !navLog || planEtdMsReactive == null) return null;
     const assembly = currentRouteAssembly();
     if (!assembly.isComplete || assembly.coords.length < 2) return null;
+    const customMs =
+      compareCustomEtdTime && /^\d{2}:\d{2}$/.test(compareCustomEtdTime)
+        ? Date.parse(`${etdDateUtc}T${compareCustomEtdTime}:00Z`)
+        : NaN;
+    const optionBEtdMs = Number.isFinite(customMs)
+      ? customMs
+      : planEtdMsReactive + compareOffsetHours * 3_600_000;
+    const optionBLabel = Number.isFinite(customMs)
+      ? `Option B (${compareCustomEtdTime}Z)`
+      : `Option B (+${compareOffsetHours}h)`;
+    const destIcao = assembly.coords[assembly.coords.length - 1]?.icao.toUpperCase() ?? '';
     return buildDepartureComparison({
       optionALabel: 'Option A (Plan)',
       optionAEtdMs: planEtdMsReactive,
-      optionBLabel: `Option B (+${compareOffsetHours}h)`,
-      optionBEtdMs: planEtdMsReactive + compareOffsetHours * 3_600_000,
+      optionBLabel,
+      optionBEtdMs,
       coords: assembly.coords,
       stations: weatherData.stations,
       stationModelForecasts,
@@ -2339,6 +2462,7 @@
       flightRules,
       minimums,
       totalDistNm,
+      selectedDestRunwayEnd: selectedRunwayByIcao[destIcao] ?? null,
     });
   })();
   $: faaRule = activeMagCourseDeg != null ? describeFaaHemisphericRule(flightRules, activeMagCourseDeg) : null;
@@ -2468,6 +2592,9 @@
           <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
           <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
         </div>
+        {#if assessment.coverageIssues.length}
+          <p class="fs-note">Coverage: {assessment.coverageIssues[0]}</p>
+        {/if}
       {:else if errorMsg}
         <div class="fs-section-head">
           <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
@@ -3021,17 +3148,27 @@
       </div>
       {#if compareEnabled}
         <div class="fs-row fs-wrap">
-          <span class="fs-note">Option B offset:</span>
+          <span class="fs-note">Option B:</span>
           {#each [2, 3, 6, 24] as hrs}
             <button
               type="button"
               class="fs-chip"
-              class:fs-chip--active={compareOffsetHours === hrs}
-              on:click={() => (compareOffsetHours = hrs)}
+              class:fs-chip--active={!compareCustomEtdTime && compareOffsetHours === hrs}
+              on:click={() => {
+                compareCustomEtdTime = '';
+                compareOffsetHours = hrs;
+              }}
             >
               +{hrs}h
             </button>
           {/each}
+          <input
+            aria-label="Custom Option B UTC time"
+            class="fs-rwy-select fs-mono"
+            type="time"
+            bind:value={compareCustomEtdTime}
+            title="Custom Option B UTC time (same date)"
+          />
         </div>
         {#if departureComparison}
           <div class="fs-compare-grid">
@@ -3118,7 +3255,23 @@
               {/if}
             </div>
           {/each}
-          <p class="fs-note">Click Option A or Option B to jump Windy’s map to that departure time.</p>
+          <div class="fs-row fs-wrap">
+            <button
+              type="button"
+              class="fs-chip"
+              on:click={() => departureComparison && handleSelectCompareOptionOnMap(departureComparison.optionB.etdEpochMs)}
+            >
+              Cue map (Option B)
+            </button>
+            <button
+              type="button"
+              class="fs-chip fs-chip--active"
+              on:click={() => departureComparison && handleAdoptCompareDeparture(departureComparison.optionB.etdEpochMs)}
+            >
+              Use Option B as planned departure
+            </button>
+          </div>
+          <p class="fs-note">Cueing the map previews that time without changing your planned ETD.</p>
         {/if}
       {/if}
     </div>
@@ -3745,18 +3898,18 @@
 
   {#if activeTab === 'weather' && assessment?.stations.length}
     <div class="fs-stations">
-      {#each assessment.stations as st}
-        {@const rwyOpts = getRunwayOptionsForStation(st.icao)}
+      {#each assessment.stations as st (st.occurrenceId)}
+        {@const rwyBasis = getRunwayBasisRowsForStation(st)}
         <article class="fs-card fs-station" class:fs-station--selected={selectedStationIcao === st.icao.toUpperCase()}>
           <div class="fs-station-top">
             <div class="fs-band-pills">
               <button type="button" class="fs-station-link fs-mono" on:click={() => handlePanToStation(st.icao)}>
-                {st.icao}
+                {st.icao}{#if st.roleLabel} ({st.roleLabel}){/if}
               </button>
               <span class="fs-src-pill" data-src={st.sourceTier === 'MODEL' ? 'MODEL' : 'OFFICIAL'}>
                 {st.sourceBadge}
               </span>
-              {#if navLog && navLog.legs.length >= 2 && st.evaluatedAtIso}
+              {#if st.evaluatedAtIso}
                 <span class="fs-mono fs-eta-tag">
                   @ {formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}
                 </span>
@@ -3770,37 +3923,52 @@
             <p class="fs-note">{st.unavailableNotice}</p>
           {:else}
             <p class="fs-mono fs-metrics">
-              {st.sourceTier === 'MODEL' ? 'Est. Ceil' : 'Ceil'}: {st.ceilingFt != null ? `${st.ceilingFt} ft` : 'CLR/Unk'} ·
-              Vis: {st.visibilitySm != null ? `${st.visibilitySm} SM` : st.sourceTier === 'MODEL' ? 'Model N/A' : 'Unk'} ·
+              {st.sourceTier === 'MODEL' ? 'Est. Ceil' : 'Ceil'}: {st.ceilingFt != null ? `${st.ceilingFt} ft` : st.sourceTier === 'MODEL' ? 'Unavail' : 'CLR/Unk'} ·
+              Vis: {st.visibilitySm != null ? `${st.visibilitySm} SM` : st.sourceTier === 'MODEL' ? 'Not checked (model)' : 'Unk'} ·
               Wind: {st.windKt != null ? `${st.windKt}${st.gustKt ? `G${st.gustKt}` : ''} kt` : 'Unk'}
             </p>
-            {#if rwyOpts.available && rwyOpts.selected}
+            {#if rwyBasis.ends.length && rwyBasis.selectedEnd}
               <div class="fs-rwy-row">
-                <span class="fs-note">Runway wind components:</span>
+                <span class="fs-note">Runway wind components (informational):</span>
                 <select
                   aria-label={`Select runway for ${st.icao}`}
                   class="fs-rwy-select fs-mono"
-                  value={rwyOpts.selected.runwayEnd}
+                  value={rwyBasis.selectedEnd}
                   on:change={(e) => handleSelectRunwayEnd(st.icao, e.currentTarget.value)}
                 >
-                  {#each rwyOpts.ends as end}
+                  {#each rwyBasis.ends as end}
                     <option value={end.runwayEnd}>Rwy {end.runwayEnd}</option>
                   {/each}
                 </select>
               </div>
-              <p
-                class="fs-mono fs-note"
-                class:fs-warn={(rwyOpts.selected.gustCrosswindKt ?? rwyOpts.selected.crosswindKt) > minimums.maxCrosswindKt}
-              >
-                Rwy {rwyOpts.selected.runwayEnd}:
-                {rwyOpts.selected.headwindKt >= 0 ? `HW ${rwyOpts.selected.headwindKt}` : `TW ${Math.abs(rwyOpts.selected.headwindKt)}`} kt ·
-                XW {rwyOpts.selected.crosswindKt} kt
-                {#if rwyOpts.selected.gustCrosswindKt != null}
-                  · Gust XW {rwyOpts.selected.gustCrosswindKt} kt
-                {/if}
-              </p>
-            {:else if st.bestRunway.reason || rwyOpts.reason}
-              <p class="fs-note">Runway wind components: {st.bestRunway.reason ?? rwyOpts.reason}</p>
+              {#if rwyBasis.observed}
+                <p
+                  class="fs-mono fs-note"
+                  class:fs-warn={Boolean(rwyBasis.observed.component && (rwyBasis.observed.component.gustCrosswindKt ?? rwyBasis.observed.component.crosswindKt) > minimums.maxCrosswindKt)}
+                >
+                  {rwyBasis.observed.sourceLabel}{#if rwyBasis.observed.validIso} ({rwyBasis.observed.validIso.slice(11, 16)}Z){/if}:
+                  {#if rwyBasis.observed.available && rwyBasis.observed.component}
+                    Rwy {rwyBasis.observed.component.runwayEnd} · {rwyBasis.observed.component.headwindKt >= 0 ? `HW ${rwyBasis.observed.component.headwindKt}` : `TW ${Math.abs(rwyBasis.observed.component.headwindKt)}`} kt · XW {rwyBasis.observed.component.crosswindKt} kt{#if rwyBasis.observed.component.gustCrosswindKt != null} · Gust XW {rwyBasis.observed.component.gustCrosswindKt} kt{:else} · No gusts reported{/if}
+                  {:else}
+                    {rwyBasis.observed.reason}
+                  {/if}
+                </p>
+              {/if}
+              {#if rwyBasis.forecast}
+                <p
+                  class="fs-mono fs-note"
+                  class:fs-warn={Boolean(rwyBasis.forecast.component && (rwyBasis.forecast.component.gustCrosswindKt ?? rwyBasis.forecast.component.crosswindKt) > minimums.maxCrosswindKt)}
+                >
+                  {rwyBasis.forecast.sourceLabel}{#if rwyBasis.forecast.validIso} ({rwyBasis.forecast.validIso.slice(11, 16)}Z){/if}:
+                  {#if rwyBasis.forecast.available && rwyBasis.forecast.component}
+                    Rwy {rwyBasis.forecast.component.runwayEnd} · {rwyBasis.forecast.component.headwindKt >= 0 ? `HW ${rwyBasis.forecast.component.headwindKt}` : `TW ${Math.abs(rwyBasis.forecast.component.headwindKt)}`} kt · XW {rwyBasis.forecast.component.crosswindKt} kt{#if rwyBasis.forecast.component.gustCrosswindKt != null} · Gust XW {rwyBasis.forecast.component.gustCrosswindKt} kt{:else} · Gusts unavail/none{/if}
+                  {:else}
+                    {rwyBasis.forecast.reason}
+                  {/if}
+                </p>
+              {/if}
+            {:else if st.bestRunway.reason}
+              <p class="fs-note">Runway wind components: {st.bestRunway.reason}</p>
             {/if}
             {#if st.sourceTier === 'MODEL' && st.modelOutlook?.available}
               <p class="fs-mono fs-note" class:fs-warn={st.modelOutlook.fogRisk || st.modelOutlook.freezingPrecip || st.modelOutlook.convectiveRisk}>
@@ -3983,6 +4151,10 @@
   <div class="fs-card fs-handoff-card">
     <span class="fs-label">FlightScore Handoff Preview</span>
     <div class="fs-handoff-list">
+      <p class="fs-note"><strong>Route in Windy:</strong> <span class="fs-mono">{handoffPreview.routeInWindy}</span></p>
+      <p class="fs-note"><strong>Draft can receive:</strong> <span class="fs-mono">{handoffPreview.draftCanReceive}</span></p>
+    </div>
+    <div class="fs-handoff-list">
       <p class="fs-note"><strong>Transfers:</strong></p>
       {#each handoffPreview.transfers as item}
         <p class="fs-note fs-mono">✓ {item}</p>
@@ -3994,9 +4166,35 @@
         <p class="fs-note">• {item}</p>
       {/each}
     </div>
-    <a class="fs-cta" href={handoffPreview.url} target="_blank" rel="noopener noreferrer">
-      Open Full Briefing in FlightScore →
-    </a>
+    {#if handoffPreview.status === 'blocked'}
+      <p class="fs-note fs-warn">{handoffPreview.blockReason}</p>
+      <button type="button" class="fs-btn" on:click={() => (activeTab = 'route')}>
+        Back to route
+      </button>
+    {:else if handoffPreview.status === 'subset'}
+      <label class="fs-note fs-handoff-ack">
+        <input type="checkbox" bind:checked={handoffSubsetAck} />
+        <span>I understand the route differences above will not transfer into the draft.</span>
+      </label>
+      <div class="fs-row">
+        <button type="button" class="fs-btn fs-btn--primary" on:click={() => (activeTab = 'route')}>
+          Back to route
+        </button>
+        {#if handoffSubsetAck}
+          <a class="fs-cta" href={handoffPreview.url} target="_blank" rel="noopener noreferrer">
+            {handoffPreview.ctaLabel} →
+          </a>
+        {:else}
+          <button type="button" class="fs-btn" disabled>
+            {handoffPreview.ctaLabel}
+          </button>
+        {/if}
+      </div>
+    {:else}
+      <a class="fs-cta" href={handoffPreview.url} target="_blank" rel="noopener noreferrer">
+        {handoffPreview.ctaLabel} →
+      </a>
+    {/if}
   </div>
   {/if}
 </section>
@@ -4742,6 +4940,12 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .fs-handoff-ack {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    cursor: pointer;
   }
   .fs-compare-notes,
   .fs-compare-leg {

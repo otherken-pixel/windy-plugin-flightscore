@@ -17,6 +17,7 @@ export interface TafAtEtdEvaluation {
   flightCategory: FlightCategory | null;
   ceilingFt: number | null;
   visibilitySm: number | null;
+  windDirDeg: number | 'VRB' | null;
   windKt: number | null;
   gustKt: number | null;
   bestRunway: BestRunwayWindResult | null;
@@ -94,6 +95,7 @@ export function evaluateTafAtEtd(
     flightCategory: null,
     ceilingFt: null,
     visibilitySm: null,
+    windDirDeg: null,
     windKt: null,
     gustKt: null,
     bestRunway: null,
@@ -147,6 +149,7 @@ export function evaluateTafAtEtd(
     flightCategory,
     ceilingFt,
     visibilitySm,
+    windDirDeg: wind.dirDeg,
     windKt: wind.speedKt,
     gustKt: wind.gustKt,
     bestRunway,

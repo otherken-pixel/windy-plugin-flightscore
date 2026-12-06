@@ -6,7 +6,7 @@
  *   2. Nearby Proxy TAF (<= 35 NM) for non-TAF GA airports within TAF horizon
  *   3. Client-side Windy Model Outlook (ECMWF/GFS/NAM/HRRR) beyond TAF range or during AWC outages
  *
- * Uses `@flightscore/scoring-core` directly for band cutoffs (80/50) and official METAR scoring.
+ * Uses `./scoring` directly for band cutoffs (80/50) and official METAR scoring.
  * Never exposes a numeric 0-100 score to the UI — only band + headline limiter + exceedances.
  */
 
@@ -94,7 +94,18 @@ export type StationWeatherSourceTier =
   | 'MODEL'
   | 'UNAVAILABLE';
 
+export interface RunwayWindSourceInput {
+  dirDeg: number | null;
+  speedKt: number | null;
+  gustKt: number | null;
+  isVariable?: boolean;
+  sourceLabel: string;
+  validIso: string | null;
+}
+
 export interface StationEvaluation {
+  occurrenceId: string;
+  roleLabel?: string;
   icao: string;
   evaluatedAtIso: string;
   flightCategory: FlightCategory | 'UNAVAILABLE';
@@ -106,12 +117,18 @@ export interface StationEvaluation {
   gustKt: number | null;
   rawMetar: string | null;
   rawTaf: string | null;
+  metarObservedIso: string | null;
   tafProxySource: { icao: string; distanceNm: number } | null;
   bestRunway: BestRunwayWindResult;
+  /** Observed surface wind basis (METAR + obs time), kept separate from forecast wind. */
+  observedRunwayWind: RunwayWindSourceInput | null;
+  /** Forecast surface wind basis (TAF/model + valid time), kept separate from observed wind. */
+  forecastRunwayWind: RunwayWindSourceInput | null;
   tafAtEtd: TafAtEtdEvaluation;
   modelOutlook: WindyModelStationOutlook | null;
   densityAltitude: DensityAltitudeResult;
   exceedances: string[];
+  coverageIssues: string[];
   unavailableNotice: string | null;
 }
 
@@ -125,6 +142,11 @@ export interface RoutePreviewAssessment {
   outlookSourceLabel: string;
   stations: StationEvaluation[];
   allExceedances: string[];
+  /** Independent Summary A: verified concerns ordered by significance. */
+  knownConcerns: string[];
+  /** Independent Summary B: missing, stale, proxy, wind-only, or unchecked coverage gaps. */
+  coverageIssues: string[];
+  coverageSummary: string;
   missingWeatherCount: number;
 }
 
@@ -285,6 +307,12 @@ export function evaluateRoutePreview(
   stationModelForecasts?: Record<string, StationModelForecastInput>,
   nowEpochMs = Date.now(),
   stationEtasIso?: Record<string, string>,
+  orderedOccurrences?: ReadonlyArray<{
+    occurrenceId: string;
+    icao: string;
+    etaIso?: string;
+    roleLabel?: string;
+  }>,
 ): RoutePreviewAssessment {
   const isIfr = flightRules === 'IFR';
   const etdMs = etdIso && Number.isFinite(Date.parse(etdIso)) ? Date.parse(etdIso) : nowEpochMs;
@@ -293,6 +321,7 @@ export function evaluateRoutePreview(
   const wxStations: WxStation[] = [];
   const evaluations: StationEvaluation[] = [];
   const allExceedances: string[] = [];
+  const allCoverageIssues: string[] = [];
   let missingWeatherCount = 0;
   let officialCount = 0;
   let modelCount = 0;
@@ -301,11 +330,49 @@ export function evaluateRoutePreview(
   const minCeil = isIfr ? minimums.ifrCeilingFt : minimums.vfrCeilingFt;
   const minVis = isIfr ? minimums.ifrVisibilitySm : minimums.vfrVisibilitySm;
 
-  for (const st of stations) {
+  const stationByIcao = new Map<string, StationWeatherPayload>();
+  for (const s of stations) {
+    stationByIcao.set(s.icao.trim().toUpperCase(), s);
+  }
+
+  const evalList: Array<{
+    occurrenceId: string;
+    roleLabel?: string;
+    st: StationWeatherPayload;
+    etaIsoOverride?: string;
+  }> =
+    orderedOccurrences && orderedOccurrences.length > 0
+      ? orderedOccurrences
+          .map((occ) => {
+            const st = stationByIcao.get(occ.icao.trim().toUpperCase());
+            return st
+              ? {
+                  occurrenceId: occ.occurrenceId,
+                  roleLabel: occ.roleLabel,
+                  st,
+                  etaIsoOverride: occ.etaIso,
+                }
+              : null;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+      : stations.map((st, idx) => ({
+          occurrenceId: `occ-${idx}-${st.icao.toUpperCase()}`,
+          st,
+        }));
+
+  for (const item of evalList) {
+    const { st, occurrenceId, roleLabel, etaIsoOverride } = item;
     const metar = st.metar;
     const rawMetar = typeof metar?.rawOb === 'string' ? metar.rawOb : null;
+    const metarObservedIso =
+      typeof metar?.reportTime === 'string'
+        ? metar.reportTime
+        : typeof metar?.obsTime === 'number' && Number.isFinite(metar.obsTime)
+          ? new Date(metar.obsTime < 1e12 ? metar.obsTime * 1000 : metar.obsTime).toISOString()
+          : null;
     const runways = st.airport?.runways ?? [];
-    const stEtdIso = stationEtasIso?.[st.icao] ?? etdIso ?? new Date(etdMs).toISOString();
+    const stEtdIso =
+      etaIsoOverride ?? stationEtasIso?.[occurrenceId] ?? stationEtasIso?.[st.icao] ?? etdIso ?? new Date(etdMs).toISOString();
     const stEtdMs = Number.isFinite(Date.parse(stEtdIso)) ? Date.parse(stEtdIso) : etdMs;
     const stIsFuture = stEtdMs > nowEpochMs + NEAR_TERM_METAR_MS;
 
@@ -343,6 +410,42 @@ export function evaluateRoutePreview(
       : null;
 
     const wind = extractMetarWind(metar);
+    const metarIsVariable =
+      wind.dirDeg === 'VRB' ||
+      (typeof metar?.wdir === 'string' && metar.wdir.trim().toUpperCase() === 'VRB');
+    const observedRunwayWind: RunwayWindSourceInput | null =
+      metar && (wind.speedKt != null || metarIsVariable)
+        ? {
+            dirDeg: metarIsVariable || wind.dirDeg === 'VRB' ? null : wind.dirDeg,
+            speedKt: wind.speedKt,
+            gustKt: wind.gustKt,
+            isVariable: metarIsVariable,
+            sourceLabel: 'Observed METAR',
+            validIso: metarObservedIso,
+          }
+        : null;
+    const forecastRunwayWind: RunwayWindSourceInput | null = tafAtEtd.covered
+      ? {
+          dirDeg: tafAtEtd.windDirDeg === 'VRB' ? null : tafAtEtd.windDirDeg,
+          speedKt: tafAtEtd.windKt,
+          gustKt: tafAtEtd.gustKt,
+          isVariable: tafAtEtd.windDirDeg === 'VRB',
+          sourceLabel: tafProxySource
+            ? `Nearby TAF (${tafProxySource.icao}, ${tafProxySource.distanceNm} NM)`
+            : 'Forecast TAF',
+          validIso: tafAtEtd.validFromIso ?? stEtdIso,
+        }
+      : modelOutlook?.available && modelOutlook.windKt != null
+        ? {
+            dirDeg: modelOutlook.windDirDeg,
+            speedKt: modelOutlook.windKt,
+            gustKt: modelOutlook.gustKt,
+            isVariable: false,
+            sourceLabel: `Windy ${modelOutlook.modelLabel} (est.)`,
+            validIso: modelOutlook.validIso ?? stEtdIso,
+          }
+        : null;
+
     const metarBestRunway = evaluateBestRunwayWind(runways, wind);
     const densityAltitude = evaluateStationDensityAltitude({
       elevFt: st.airport?.elevFt,
@@ -351,6 +454,7 @@ export function evaluateRoutePreview(
     });
 
     const exceedances: string[] = [];
+    const stationCoverageIssues: string[] = [];
 
     // Decide primary ETD weather source tier for this station
     let sourceTier: StationWeatherSourceTier = 'UNAVAILABLE';
@@ -421,7 +525,7 @@ export function evaluateRoutePreview(
       // Future ETD (or missing METAR) covered by on-field TAF or nearby proxy TAF
       sourceTier = tafProxySource ? 'NEARBY_TAF' : 'TAF';
       sourceBadge = tafProxySource
-        ? `TAF via ${tafProxySource.icao} (${tafProxySource.distanceNm} NM)`
+        ? `Nearby TAF: ${tafProxySource.icao}, ${tafProxySource.distanceNm} NM`
         : 'TAF @ ETD';
       officialCount += 1;
 
@@ -432,8 +536,13 @@ export function evaluateRoutePreview(
       gustKt = tafAtEtd.gustKt;
       if (tafAtEtd.bestRunway) bestRunway = tafAtEtd.bestRunway;
 
+      if (tafProxySource) {
+        stationCoverageIssues.push(
+          `${st.icao}: Nearby TAF: ${tafProxySource.icao}, ${tafProxySource.distanceNm} NM (not on-field)`,
+        );
+      }
       const tafLabel = tafProxySource
-        ? `${st.icao} (TAF via ${tafProxySource.icao})`
+        ? `${st.icao} (Nearby TAF: ${tafProxySource.icao}, ${tafProxySource.distanceNm} NM)`
         : `${st.icao} (TAF @ ETD)`;
       exceedances.push(...evaluateTafMinimums(tafLabel, tafAtEtd, flightRules, minimums));
     } else if (modelOutlook?.available) {
@@ -443,21 +552,35 @@ export function evaluateRoutePreview(
       modelCount += 1;
       modelLabelUsed = modelOutlook.modelLabel;
 
-      flightCategory = modelOutlook.flightCategory ?? 'VFR';
+      flightCategory = modelOutlook.flightCategory ?? 'UNAVAILABLE';
       ceilingFt = modelOutlook.ceilingFt;
       visibilitySm = null; // Explicitly unreported by model — never fake "10 SM"
       windKt = modelOutlook.windKt;
       gustKt = modelOutlook.gustKt;
       if (modelOutlook.bestRunway) bestRunway = modelOutlook.bestRunway;
 
+      if (!modelOutlook.hasCeilingEvidence) {
+        stationCoverageIssues.push(
+          `${st.icao}: Cannot assess ceiling/visibility (wind-only ${modelOutlook.modelLabel} data)`,
+        );
+      } else {
+        stationCoverageIssues.push(
+          `${st.icao}: ${modelOutlook.modelLabel} model estimate (official visibility not checked)`,
+        );
+      }
+
       exceedances.push(...evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums));
     } else {
       missingWeatherCount += 1;
       unavailableNotice = st.metarUnavailableReason ?? st.tafUnavailableReason ?? 'Weather unavailable';
+      stationCoverageIssues.push(`${st.icao}: ${unavailableNotice}`);
     }
 
     allExceedances.push(...exceedances);
+    allCoverageIssues.push(...stationCoverageIssues);
     evaluations.push({
+      occurrenceId,
+      roleLabel,
       icao: st.icao,
       evaluatedAtIso: new Date(stEtdMs).toISOString(),
       flightCategory,
@@ -469,15 +592,24 @@ export function evaluateRoutePreview(
       gustKt,
       rawMetar,
       rawTaf,
+      metarObservedIso,
       tafProxySource,
       bestRunway,
+      observedRunwayWind,
+      forecastRunwayWind,
       tafAtEtd,
       modelOutlook,
       densityAltitude,
       exceedances,
+      coverageIssues: stationCoverageIssues,
       unavailableNotice,
     });
   }
+
+  const coverageSummary =
+    allCoverageIssues.length > 0
+      ? allCoverageIssues[0]
+      : 'Checked official METAR/TAF available for route stations';
 
   // Determine route-level source provenance
   const coveredEvaluations = evaluations.filter((e) => e.sourceTier !== 'UNAVAILABLE');
@@ -489,6 +621,9 @@ export function evaluateRoutePreview(
       outlookSourceLabel: 'Unavailable',
       stations: evaluations,
       allExceedances,
+      knownConcerns: allExceedances,
+      coverageIssues: allCoverageIssues,
+      coverageSummary: allCoverageIssues[0] ?? 'Weather unavailable for all route stations',
       missingWeatherCount,
     };
   }
@@ -509,7 +644,7 @@ export function evaluateRoutePreview(
         ? `Windy Model Outlook (${modelLabelUsed ?? 'ECMWF'})`
         : `Mixed Official + ${modelLabelUsed ?? 'Model'} Outlook`;
 
-  // Path A: Near-term official METAR scoring via `@flightscore/scoring-core`
+  // Path A: Near-term official METAR scoring via `./scoring`
   if (!isFutureEtd && wxStations.length > 0) {
     const scored = scoreRouteWeather(wxStations, Math.max(10, routeDistNm), isIfr);
     if (scored) {
@@ -547,17 +682,21 @@ export function evaluateRoutePreview(
         outlookSourceLabel,
         stations: evaluations,
         allExceedances,
+        knownConcerns: allExceedances,
+        coverageIssues: allCoverageIssues,
+        coverageSummary,
         missingWeatherCount,
       };
     }
   }
 
   // Path B: Future ETD (TAF / Nearby TAF / Windy Model) or AWC METAR fallback evaluation
-  let worstSeverity = 0;
-  let worstCat = 'VFR';
+  let worstSeverity = -1;
+  let worstCat: FlightCategory | 'UNAVAILABLE' = 'UNAVAILABLE';
   let hasSevereHazard = false;
 
   for (const ev of coveredEvaluations) {
+    if (ev.flightCategory === 'UNAVAILABLE') continue;
     const sev = CAT_SEVERITY[ev.flightCategory] ?? 0;
     if (sev > worstSeverity) {
       worstSeverity = sev;
@@ -570,9 +709,9 @@ export function evaluateRoutePreview(
 
   let band: PreviewBandLabel = 'Low Risk';
   let headlineLimiter =
-    outlookSource === 'MODEL'
-      ? `${worstCat} model outlook (${modelLabelUsed ?? 'ECMWF'}) — within minimums`
-      : `${worstCat} forecast at ETD — within minimums`;
+    allCoverageIssues.length > 0
+      ? 'No concerns found in checked data (see coverage gaps)'
+      : 'No concerns found in checked official forecast';
 
   if (hasSevereHazard) {
     band = 'High Risk';
@@ -586,9 +725,18 @@ export function evaluateRoutePreview(
   } else if (allExceedances.length > 0) {
     band = allExceedances.length >= 2 ? 'High Risk' : 'Moderate Risk';
     headlineLimiter = allExceedances[0];
+  } else if (worstCat === 'UNAVAILABLE') {
+    // Wind-only model or missing ceiling/visibility on every station — NEVER claim VFR / Low Risk / within minimums
+    band = 'Unavailable';
+    headlineLimiter =
+      allCoverageIssues[0] ?? 'Cannot assess ceiling/visibility — required forecast fields unavailable';
   } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
     band = 'Moderate Risk';
-    headlineLimiter = `${worstCat} conditions forecast at ETD`;
+    headlineLimiter = `${worstCat} conditions forecast at crossing time`;
+  } else if (outlookSource === 'MODEL') {
+    // Model cannot verify official visibility or minimums — cap at Moderate Risk, never claim "within minimums"
+    band = 'Moderate Risk';
+    headlineLimiter = `No concerns found in checked ${modelLabelUsed ?? 'model'} fields (official visibility not checked)`;
   } else if (missingWeatherCount > 0) {
     band = 'Moderate Risk';
     headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
@@ -601,6 +749,9 @@ export function evaluateRoutePreview(
     outlookSourceLabel,
     stations: evaluations,
     allExceedances,
+    knownConcerns: allExceedances,
+    coverageIssues: allCoverageIssues,
+    coverageSummary,
     missingWeatherCount,
   };
 }

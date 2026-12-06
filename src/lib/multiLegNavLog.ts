@@ -57,8 +57,20 @@ export interface MultiLegRow {
   isFlyOverAfter: boolean;
 }
 
+export interface ItineraryOccurrence {
+  occurrenceId: string;
+  icao: string;
+  roleLabel: 'Departure' | 'Stop' | 'Arrival';
+  etaEpochMs: number;
+  etaIso: string;
+  etaLabel: string;
+  offsetFromEtdMin: number;
+}
+
 export interface MultiLegNavLog {
   legs: MultiLegRow[];
+  /** Canonical ordered waypoint occurrences with stable occurrenceIds (handles repeated ICAOs on round-trips). */
+  occurrences: ItineraryOccurrence[];
   stationEtasIso: Record<string, string>;
   stationEtaLabels: Record<string, string>;
   totalDistanceNm: number;
@@ -183,6 +195,7 @@ export function buildMultiLegNavLog(params: {
   if (!coords.length) {
     return {
       legs: [],
+      occurrences: [],
       stationEtasIso,
       stationEtaLabels,
       totalDistanceNm: 0,
@@ -226,8 +239,22 @@ export function buildMultiLegNavLog(params: {
     }
   }
 
-  stationEtasIso[coords[0].icao] = new Date(etdEpochMs).toISOString();
-  stationEtaLabels[coords[0].icao] = formatShortUtcStamp(etdEpochMs);
+  const depIso = new Date(etdEpochMs).toISOString();
+  const depLabel = formatShortUtcStamp(etdEpochMs);
+  stationEtasIso[coords[0].icao] = depIso;
+  stationEtaLabels[coords[0].icao] = depLabel;
+
+  const occurrences: ItineraryOccurrence[] = [
+    {
+      occurrenceId: `occ-0-${coords[0].icao.toUpperCase()}`,
+      icao: coords[0].icao,
+      roleLabel: 'Departure',
+      etaEpochMs: etdEpochMs,
+      etaIso: depIso,
+      etaLabel: depLabel,
+      offsetFromEtdMin: 0,
+    },
+  ];
 
   const legs: MultiLegRow[] = [];
   let cursorMs = etdEpochMs;
@@ -346,8 +373,20 @@ export function buildMultiLegNavLog(params: {
     totalFlightMin += eteMin;
     totalFuelGal += fuelGal;
 
-    stationEtasIso[b.icao] = new Date(arrEpochMs).toISOString();
-    stationEtaLabels[b.icao] = formatShortUtcStamp(arrEpochMs);
+    const arrIso = new Date(arrEpochMs).toISOString();
+    const arrLabel = formatShortUtcStamp(arrEpochMs);
+    stationEtasIso[b.icao] = arrIso;
+    stationEtaLabels[b.icao] = arrLabel;
+
+    occurrences.push({
+      occurrenceId: `occ-${i + 1}-${b.icao.toUpperCase()}`,
+      icao: b.icao,
+      roleLabel: i === coords.length - 2 ? 'Arrival' : 'Stop',
+      etaEpochMs: arrEpochMs,
+      etaIso: arrIso,
+      etaLabel: arrLabel,
+      offsetFromEtdMin: Math.max(0, Math.round((arrEpochMs - etdEpochMs) / 60_000)),
+    });
 
     legs.push({
       index: i,
@@ -406,6 +445,7 @@ export function buildMultiLegNavLog(params: {
 
   return {
     legs,
+    occurrences,
     stationEtasIso,
     stationEtaLabels,
     totalDistanceNm,

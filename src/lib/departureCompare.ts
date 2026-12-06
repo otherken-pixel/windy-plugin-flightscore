@@ -23,6 +23,7 @@ import {
 } from './personalMinimums';
 import type { RouteCoordPoint } from './routeGeo';
 import type { RouteStopEntry } from './routeStops';
+import { evaluateAllRunwayEnds } from './runwayWind';
 import { altitudeFtToWindyLevel } from './windyLevels';
 import type { LegWindState, LegWindStatus } from './windState';
 
@@ -186,6 +187,9 @@ export interface DepartureOptionSummary {
   destGustCrosswindKt: number | null;
   destCrosswindKt: number | null;
   destRunwayEnd: string | null;
+  destWindSourceLabel: string | null;
+  arrivalLocalAndUtc: string | null;
+  timingProvisional: boolean;
   forecastGapCount: number;
   legs: DepartureOptionLegSnapshot[];
   navLog: MultiLegNavLog;
@@ -224,6 +228,8 @@ function buildSingleOptionSummary(params: {
   flightRules: 'VFR' | 'IFR';
   minimums: LocalPersonalMinimums;
   totalDistNm: number;
+  /** Pilot-selected destination runway end locked across BOTH Option A and Option B (TR-08). */
+  selectedDestRunwayEnd?: string | null;
 }): DepartureOptionSummary {
   // Pass 1: estimate leg times (no-wind baseline) to compute each leg's midpoint timestamp
   const prelim = buildMultiLegNavLog({
@@ -236,29 +242,32 @@ function buildSingleOptionSummary(params: {
     stopEntries: params.stopEntries,
   });
 
-  // Evaluate each leg's wind at that leg's actual midpoint timestamp for this departure option
-  const legWinds: Record<number, LegWindState> = {};
-  for (const leg of prelim.legs) {
-    const midMs = Math.round((leg.depEpochMs + leg.arrEpochMs) / 2);
-    const fcstEntry = params.legMidForecasts.find((m) => m.legIndex === leg.index);
-    const samples = fcstEntry
-      ? extractRouteAveragedWinds([{ forecastData: fcstEntry.fcst, targetEpochMs: midMs }], [params.cruiseAltFt])
-      : [];
-    const s = samples[0];
-    if (s) {
-      legWinds[leg.index] = {
-        status: 'valid',
-        tailwindKt: computeTailwindKt(s.windDirDeg, s.windSpeedKt, leg.trueCourseDeg),
-        windDirDeg: s.windDirDeg,
-        windSpeedKt: s.windSpeedKt,
-      };
-    } else {
-      legWinds[leg.index] = { status: 'unavailable', tailwindKt: null };
+  const sampleLegWindsForNavLog = (sourceLog: MultiLegNavLog): Record<number, LegWindState> => {
+    const out: Record<number, LegWindState> = {};
+    for (const leg of sourceLog.legs) {
+      const midMs = Math.round((leg.depEpochMs + leg.arrEpochMs) / 2);
+      const fcstEntry = params.legMidForecasts.find((m) => m.legIndex === leg.index);
+      const samples = fcstEntry
+        ? extractRouteAveragedWinds([{ forecastData: fcstEntry.fcst, targetEpochMs: midMs }], [params.cruiseAltFt])
+        : [];
+      const s = samples[0];
+      if (s) {
+        out[leg.index] = {
+          status: 'valid',
+          tailwindKt: computeTailwindKt(s.windDirDeg, s.windSpeedKt, leg.trueCourseDeg),
+          windDirDeg: s.windDirDeg,
+          windSpeedKt: s.windSpeedKt,
+        };
+      } else {
+        out[leg.index] = { status: 'unavailable', tailwindKt: null };
+      }
     }
-  }
+    return out;
+  };
 
-  // Pass 2: final wind-adjusted NavLog + ETA-progressed route weather assessment
-  const navLog = buildMultiLegNavLog({
+  // Pass 2: wind-adjusted NavLog
+  let legWinds = sampleLegWindsForNavLog(prelim);
+  let navLog = buildMultiLegNavLog({
     coords: params.coords,
     etdEpochMs: params.etdEpochMs,
     tasKt: params.tasKt,
@@ -268,6 +277,37 @@ function buildSingleOptionSummary(params: {
     stopEntries: params.stopEntries,
     legWinds,
   });
+
+  // Bounded Pass 3 recomputation if wind shifted any leg midpoint by > 15 min (TR-05 step 5)
+  let timingProvisional = navLog.hasNoWindEstimate;
+  const maxMidShiftMin = navLog.legs.reduce((max, leg, idx) => {
+    const pLeg = prelim.legs[idx];
+    if (!pLeg) return max;
+    const shift = Math.abs((leg.depEpochMs + leg.arrEpochMs) / 2 - (pLeg.depEpochMs + pLeg.arrEpochMs) / 2) / 60_000;
+    return Math.max(max, shift);
+  }, 0);
+  if (maxMidShiftMin > 15) {
+    const refinedWinds = sampleLegWindsForNavLog(navLog);
+    const refinedLog = buildMultiLegNavLog({
+      coords: params.coords,
+      etdEpochMs: params.etdEpochMs,
+      tasKt: params.tasKt,
+      gph: params.gph,
+      usableFuelGal: params.usableFuelGal,
+      turnTimeMin: params.turnTimeMin,
+      stopEntries: params.stopEntries,
+      legWinds: refinedWinds,
+    });
+    const secondShift = refinedLog.legs.reduce((max, leg, idx) => {
+      const prev = navLog.legs[idx];
+      if (!prev) return max;
+      const shift = Math.abs((leg.depEpochMs + leg.arrEpochMs) / 2 - (prev.depEpochMs + prev.arrEpochMs) / 2) / 60_000;
+      return Math.max(max, shift);
+    }, 0);
+    legWinds = refinedWinds;
+    navLog = refinedLog;
+    if (secondShift > 15 || navLog.hasNoWindEstimate) timingProvisional = true;
+  }
 
   const assessment = evaluateRoutePreview(
     params.stations,
@@ -279,6 +319,12 @@ function buildSingleOptionSummary(params: {
     params.stationModelForecasts,
     Date.now(),
     navLog.stationEtasIso,
+    navLog.occurrences.map((o) => ({
+      occurrenceId: o.occurrenceId,
+      icao: o.icao,
+      etaIso: o.etaIso,
+      roleLabel: o.roleLabel,
+    })),
   );
 
   const evalByIcao = new Map(assessment.stations.map((s) => [s.icao.toUpperCase(), s]));
@@ -320,17 +366,48 @@ function buildSingleOptionSummary(params: {
   const windAdjustedTotalsAvailable = windCoverageStatus === 'complete';
 
   const destEval = assessment.stations[assessment.stations.length - 1];
+  const destStationPayload = params.stations.find(
+    (s) => s.icao.toUpperCase() === (destEval?.icao ?? '').toUpperCase(),
+  );
+  const destRunways = destStationPayload?.airport?.runways ?? [];
+  const destWindBasis = destEval?.forecastRunwayWind ?? destEval?.observedRunwayWind ?? null;
+  let destRunwayEnd = destEval?.bestRunway.runwayEnd ?? null;
+  let destCrosswindKt = destEval?.bestRunway.crosswindKt ?? null;
+  let destGustCrosswindKt = destEval?.bestRunway.gustCrosswindKt ?? null;
+  if (params.selectedDestRunwayEnd && destRunways.length && destWindBasis) {
+    const allEnds = evaluateAllRunwayEnds(destRunways, {
+      dirDeg: destWindBasis.isVariable ? null : destWindBasis.dirDeg,
+      speedKt: destWindBasis.speedKt,
+      gustKt: destWindBasis.gustKt,
+    });
+    if (allEnds.available) {
+      const picked = allEnds.ends.find((e) => e.runwayEnd === params.selectedDestRunwayEnd);
+      if (picked) {
+        destRunwayEnd = picked.runwayEnd;
+        destCrosswindKt = picked.crosswindKt;
+        destGustCrosswindKt = picked.gustCrosswindKt;
+      }
+    }
+  }
+
   const forecastGapCount =
     navLog.windUnavailableCount +
     assessment.stations.filter((s) => s.flightCategory === 'UNAVAILABLE' || Boolean(s.unavailableNotice)).length;
 
   const depCoord = params.coords[0];
+  const destCoord = params.coords[params.coords.length - 1];
   const fmt = formatDepartureLocalAndUtc(params.etdEpochMs, depCoord?.lon, depCoord?.lat);
+  const arrOcc = navLog.occurrences[navLog.occurrences.length - 1];
+  const arrFmt = arrOcc
+    ? formatDepartureLocalAndUtc(arrOcc.etaEpochMs, destCoord?.lon, destCoord?.lat)
+    : null;
 
   return {
     label: params.label,
     etdEpochMs: params.etdEpochMs,
     etdLocalAndUtc: fmt.combined,
+    arrivalLocalAndUtc: arrFmt?.combined ?? null,
+    timingProvisional,
     band: assessment.band,
     headlineLimiter: assessment.headlineLimiter,
     totalFlightMin: windAdjustedTotalsAvailable ? navLog.totalFlightMin : null,
@@ -344,9 +421,10 @@ function buildSingleOptionSummary(params: {
     windAdjustedTotalsAvailable,
     fuelWarningCount: navLog.fuelWarningCount,
     hasNoWindEstimate: navLog.hasNoWindEstimate,
-    destGustCrosswindKt: destEval?.bestRunway.gustCrosswindKt ?? null,
-    destCrosswindKt: destEval?.bestRunway.crosswindKt ?? null,
-    destRunwayEnd: destEval?.bestRunway.runwayEnd ?? null,
+    destGustCrosswindKt,
+    destCrosswindKt,
+    destRunwayEnd,
+    destWindSourceLabel: destWindBasis?.sourceLabel ?? null,
     forecastGapCount,
     legs,
     navLog,
@@ -376,6 +454,7 @@ export function buildDepartureComparison(params: {
   flightRules: 'VFR' | 'IFR';
   minimums: LocalPersonalMinimums;
   totalDistNm: number;
+  selectedDestRunwayEnd?: string | null;
 }): DepartureComparisonResult {
   const optionA = buildSingleOptionSummary({
     ...params,

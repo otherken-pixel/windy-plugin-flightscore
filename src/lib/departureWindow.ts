@@ -54,8 +54,23 @@ export function evaluateDepartureWindow(
   stepHours = 2,
   stationModelForecasts?: Record<string, StationModelForecastInput>,
   anchorEtdMs?: number | null,
+  occurrenceOffsets?: ReadonlyArray<{ occurrenceId: string; icao: string; offsetFromEtdMin: number }>,
 ): DepartureWindowSlot[] {
   if (!stations.length) return [];
+
+  const stationByIcao = new Map<string, StationWeatherPayload>();
+  for (const s of stations) {
+    stationByIcao.set(s.icao.trim().toUpperCase(), s);
+  }
+  const evalEntries: Array<{ st: StationWeatherPayload; offsetMin: number }> =
+    occurrenceOffsets && occurrenceOffsets.length > 0
+      ? occurrenceOffsets
+          .map((occ) => {
+            const st = stationByIcao.get(occ.icao.trim().toUpperCase());
+            return st ? { st, offsetMin: occ.offsetFromEtdMin } : null;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+      : stations.map((st) => ({ st, offsetMin: 0 }));
 
   // Anchor around the user's selected ETD when planning > 2h ahead so the strip
   // and Sweet Spot matrix always show the day/hours of the planned flight.
@@ -87,16 +102,18 @@ export function evaluateDepartureWindow(
     let hasSevereModelHazard = false;
     const exceedances: string[] = [];
 
-    for (const st of stations) {
+    for (const { st, offsetMin } of evalEntries) {
       const runways = st.airport?.runways ?? [];
+      const stEpochMs = epochMs + offsetMin * 60_000;
+      const stIso = new Date(stEpochMs).toISOString();
 
-      // Tier 1: On-field TAF
-      let tafEval = evaluateTafAtEtd(st.taf, iso, runways);
+      // Tier 1: On-field TAF at this occurrence's crossing time (ETD + offset)
+      let tafEval = evaluateTafAtEtd(st.taf, stIso, runways);
       let usedProxy = false;
 
       // Tier 2: Nearby Proxy TAF
       if (!tafEval.covered && st.nearbyTaf?.taf) {
-        const proxy = evaluateTafAtEtd(st.nearbyTaf.taf, iso, runways);
+        const proxy = evaluateTafAtEtd(st.nearbyTaf.taf, stIso, runways);
         if (proxy.covered) {
           tafEval = proxy;
           usedProxy = true;
@@ -136,13 +153,13 @@ export function evaluateDepartureWindow(
         continue;
       }
 
-      // Tier 3: Client-side Windy Model Outlook
+      // Tier 3: Client-side Windy Model Outlook at this occurrence's crossing time
       const modelInput = stationModelForecasts?.[st.icao];
       if (modelInput) {
         const model = evaluateWindyModelAtTime({
           forecastData: modelInput.forecastData,
           product: modelInput.product,
-          targetEpochMs: epochMs,
+          targetEpochMs: stEpochMs,
           runways,
           elevFt: st.airport?.elevFt ?? null,
         });
@@ -197,7 +214,7 @@ export function evaluateDepartureWindow(
         sourceKind: 'UNAVAILABLE',
         limiter: 'No TAF or model coverage for this hour',
         coveredCount,
-        totalStations: stations.length,
+        totalStations: evalEntries.length,
       });
       continue;
     }

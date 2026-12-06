@@ -41,6 +41,12 @@ export interface WindyModelStationOutlook {
   freezingPrecip: boolean;
   convectiveRisk: boolean;
   densityAltFt: number | null;
+  /** True when the model payload supplied usable ceiling or cloud-cover fields. */
+  hasCeilingEvidence: boolean;
+  /** Always false for Windy point models (models do not report official visibility SM). */
+  hasVisibilityEvidence: boolean;
+  /** Explicit list of missing required fields (e.g. ['ceiling', 'visibility']). */
+  missingFields: string[];
   summary: string;
 }
 
@@ -103,6 +109,9 @@ export function evaluateWindyModelAtTime(params: {
     freezingPrecip: false,
     convectiveRisk: false,
     densityAltFt: null,
+    hasCeilingEvidence: false,
+    hasVisibilityEvidence: false,
+    missingFields: ['ceiling', 'visibility', 'wind'],
     summary: `No ${modelLabel} forecast for this time`,
   };
 
@@ -206,23 +215,30 @@ export function evaluateWindyModelAtTime(params: {
     (cape != null && cape >= 400 && precipMm != null && precipMm >= 1) ||
     (convPrecip != null && convPrecip >= 2);
 
-  // Derive conservative model flight category
-  let flightCategory: FlightCategory = 'VFR';
+  const hasCeilingEvidence = ceilingFt != null || hasCloudCoverData || cbaseM != null;
+  const hasVisibilityEvidence = false; // Windy point models do not provide official visibility SM
+  const missingFields: string[] = [];
+  if (!hasCeilingEvidence) missingFields.push('ceiling');
+  if (!hasVisibilityEvidence) missingFields.push('visibility');
+  if (windKt == null) missingFields.push('wind');
+
+  // Derive conservative model flight category.
+  // Never default to 'VFR' when ceiling/cloud/fog evidence is completely absent (e.g. wind-only data).
+  let flightCategory: FlightCategory | null = null;
   if (ceilingFt != null && ceilingFt < 500) {
     flightCategory = 'LIFR';
   } else if (ceilingFt != null && ceilingFt < 1000) {
     flightCategory = 'IFR';
   } else if (ceilingFt != null && ceilingFt < 3000) {
     flightCategory = 'MVFR';
-  }
-  if (fogRisk && flightCategory === 'VFR') {
+  } else if (fogRisk || (precipMm != null && precipMm >= 4)) {
     flightCategory = 'MVFR';
-  }
-  if (precipMm != null && precipMm >= 4 && flightCategory === 'VFR') {
-    flightCategory = 'MVFR';
+  } else if (hasCeilingEvidence) {
+    // Cloud/ceiling fields were explicitly present and above 3,000 ft with no fog/heavy precip
+    flightCategory = 'VFR';
   }
 
-  const parts: string[] = [flightCategory];
+  const parts: string[] = [flightCategory ? `${flightCategory} (model est.)` : 'Est. (ceil/vis unavailable)'];
   if (ceilingFt != null) {
     parts.push(`est ceil ${ceilingFt.toLocaleString()} ft`);
   }
@@ -259,6 +275,9 @@ export function evaluateWindyModelAtTime(params: {
     freezingPrecip,
     convectiveRisk,
     densityAltFt,
+    hasCeilingEvidence,
+    hasVisibilityEvidence,
+    missingFields,
     summary: parts.join(' · '),
   };
 }

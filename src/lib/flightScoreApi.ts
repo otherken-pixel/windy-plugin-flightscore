@@ -213,8 +213,20 @@ export function buildFlightScoreDeepLink(params: {
   return `${origin}/app/create?${sp.toString()}`;
 }
 
+export type HandoffMatchStatus = 'identical' | 'subset' | 'blocked';
+
 export interface FlightScoreHandoffPreview {
   url: string;
+  /** Exact route currently loaded in Windy (including coordinate detours and >4 stops). */
+  routeInWindy: string;
+  /** Exact route derived from the outgoing FlightScore `/app/create` URL parameters. */
+  draftCanReceive: string;
+  /** `'identical'` | `'subset'` (requires explicit acknowledgement) | `'blocked'` (stale/invalid). */
+  status: HandoffMatchStatus;
+  blockReason: string | null;
+  requiresAcknowledgement: boolean;
+  ctaLabel: string;
+  differences: string[];
   transfers: string[];
   notTransferred: string[];
 }
@@ -227,14 +239,17 @@ const STOP_TYPE_LABEL: Record<string, string> = {
 };
 
 /**
- * Build an explicit pre-handoff summary listing exactly what carries over into FlightScore
- * `/app/create` and what stays in Windy (never silently dropping stop types or aircraft assumptions).
+ * Build an explicit canonical pre-handoff preview (TR-09) directly from the outgoing `/app/create`
+ * URL payload. Compares `Route in Windy` against `Draft can receive`, discloses every dropped
+ * coordinate detour, excess stop, or stop-type difference, gates shortened drafts behind explicit
+ * acknowledgement, and blocks handoff when the route is stale or incomplete.
  */
 export function buildFlightScoreHandoffPreview(params: {
   dep: string;
   dest: string;
   stops?: string[];
   stopEntries?: ReadonlyArray<{ code: string; type: string }>;
+  customWaypoints?: ReadonlyArray<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }>;
   altFt?: number | null;
   etdIso?: string | null;
   etdDisplay?: string | null;
@@ -242,6 +257,8 @@ export function buildFlightScoreHandoffPreview(params: {
   tasKt?: number | null;
   gph?: number | null;
   usableFuelGal?: number | null;
+  isStale?: boolean;
+  isRouteIncomplete?: boolean;
   appOrigin?: string;
 }): FlightScoreHandoffPreview {
   const dep = params.dep.trim().toUpperCase();
@@ -251,8 +268,23 @@ export function buildFlightScoreHandoffPreview(params: {
       ? params.stopEntries.map((s) => s.code.trim().toUpperCase())
       : (params.stops ?? []).map((s) => s.trim().toUpperCase())
   ).filter(Boolean);
+  const customWps = params.customWaypoints ?? [];
   const transferredStops = allStops.slice(0, 4);
   const extraStops = allStops.slice(4);
+
+  // Build full Windy route display (including coordinate detours at their exact positions)
+  const windyParts: string[] = [];
+  if (dep) windyParts.push(dep);
+  for (let i = 0; i <= allStops.length; i++) {
+    for (const cw of customWps) {
+      if (cw.afterIcaoIndex === i) {
+        windyParts.push(`${cw.icao} (${cw.lat.toFixed(2)}, ${cw.lon.toFixed(2)})`);
+      }
+    }
+    if (i < allStops.length) windyParts.push(allStops[i]);
+  }
+  if (dest) windyParts.push(dest);
+  const routeInWindy = windyParts.join(' → ') || '—';
 
   const url = buildFlightScoreDeepLink({
     dep,
@@ -264,8 +296,17 @@ export function buildFlightScoreHandoffPreview(params: {
     appOrigin: params.appOrigin,
   });
 
-  const routeChain = [dep, ...transferredStops, dest].filter(Boolean).join(' → ') || '—';
-  const transfers: string[] = [`Route: ${routeChain}`];
+  // Derive `draftCanReceive` strictly from the actual outgoing URL parameters (TR-09)
+  const parsedOut = new URL(url);
+  const outDep = parsedOut.searchParams.get('dep') ?? '';
+  const outDest = parsedOut.searchParams.get('dest') ?? '';
+  const outStops = (parsedOut.searchParams.get('stops') ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const draftCanReceive = [outDep, ...outStops, outDest].filter(Boolean).join(' → ') || '—';
+
+  const transfers: string[] = [`Route: ${draftCanReceive}`];
   if (params.etdDisplay || params.etdIso) {
     transfers.push(`ETD: ${params.etdDisplay || params.etdIso}`);
   }
@@ -279,16 +320,22 @@ export function buildFlightScoreHandoffPreview(params: {
     transfers.push(`Rules: ${params.rules}`);
   }
 
-  const notTransferred: string[] = [];
+  const differences: string[] = [];
+  if (customWps.length > 0) {
+    const cwLabels = customWps.map((c) => `${c.icao} (${c.lat.toFixed(2)}, ${c.lon.toFixed(2)})`).join(', ');
+    differences.push(`Coordinate detour dropped: ${cwLabels} — not supported by current /app/create link`);
+  }
+  if (extraStops.length > 0) {
+    differences.push(`Stops beyond first 4 dropped: ${extraStops.join(', ')}`);
+  }
   if (params.stopEntries && params.stopEntries.length > 0) {
     const typedDesc = params.stopEntries
       .map((s) => `${s.code.trim().toUpperCase()} (${STOP_TYPE_LABEL[s.type] ?? s.type})`)
       .join(', ');
-    notTransferred.push(`Stop types (${typedDesc}) — re-confirm Fuel Stop vs. Fly-Over in FlightScore`);
+    differences.push(`Stop types not preserved (${typedDesc}) — re-confirm Fuel Stop vs. Fly-Over in FlightScore`);
   }
-  if (extraStops.length > 0) {
-    notTransferred.push(`Stops beyond the first 4 (${extraStops.join(', ')}) — add manually in FlightScore`);
-  }
+
+  const notTransferred: string[] = [...differences];
   if (params.tasKt || params.gph || params.usableFuelGal) {
     const perfParts: string[] = [];
     if (params.tasKt) perfParts.push(`${Math.round(params.tasKt)} kt TAS`);
@@ -298,5 +345,39 @@ export function buildFlightScoreHandoffPreview(params: {
   }
   notTransferred.push('Windy map layers, model overlays, and un-synced local personal minimums');
 
-  return { url, transfers, notTransferred };
+  let status: HandoffMatchStatus = 'identical';
+  let blockReason: string | null = null;
+  if (!outDep || !outDest) {
+    status = 'blocked';
+    blockReason = 'Enter both departure and destination before opening a FlightScore draft.';
+  } else if (params.isRouteIncomplete) {
+    status = 'blocked';
+    blockReason = 'Resolve missing waypoint coordinates before handing off to FlightScore.';
+  } else if (params.isStale) {
+    status = 'blocked';
+    blockReason = 'Route inputs changed since the last check — press Check Route Weather before handoff.';
+  } else if (differences.length > 0) {
+    status = 'subset';
+  }
+
+  const requiresAcknowledgement = status === 'subset';
+  const ctaLabel =
+    status === 'blocked'
+      ? 'Handoff blocked'
+      : status === 'subset'
+        ? 'Open shortened draft'
+        : 'Open draft in FlightScore';
+
+  return {
+    url,
+    routeInWindy,
+    draftCanReceive,
+    status,
+    blockReason,
+    requiresAcknowledgement,
+    ctaLabel,
+    differences,
+    transfers,
+    notTransferred,
+  };
 }

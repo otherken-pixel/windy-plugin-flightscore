@@ -202,8 +202,11 @@ export function evaluateAllRunwayEnds(
     };
   }
 
-  if (wind.dirDeg === 'VRB' || wind.dirDeg == null) {
-    return { available: false, reason: 'Variable or missing wind direction', ends: [] };
+  if (wind.dirDeg === 'VRB') {
+    return { available: false, reason: `Variable wind (${wind.speedKt} kt) — direction variable`, ends: [] };
+  }
+  if (wind.dirDeg == null) {
+    return { available: false, reason: 'Wind direction unavailable', ends: [] };
   }
 
   for (const rwy of runways) {

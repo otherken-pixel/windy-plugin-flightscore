@@ -16,7 +16,7 @@ import {
   type RunwayGeometry,
 } from './runwayWind';
 import {
-  findNearestTimestampIndex,
+  findTimestampIndexWithinCoverage,
   parseFiniteForecastNumber,
   unwrapWindyForecastData,
 } from './windyPayload';
@@ -46,7 +46,6 @@ export interface WindyModelStationOutlook {
 
 const MS_TO_KT = 1.943844;
 const M_TO_FT = 3.28084;
-const MAX_TIME_DELTA_MS = 6 * 3_600_000;
 
 export function formatWindyModelLabel(product: string): string {
   const p = product.trim().toLowerCase();
@@ -110,11 +109,12 @@ export function evaluateWindyModelAtTime(params: {
   const unwrapped = unwrapWindyForecastData(params.forecastData);
   if (!unwrapped) return empty;
   const { data, timestampsMs } = unwrapped;
-  const { idx, diffMs } = findNearestTimestampIndex(timestampsMs, params.targetEpochMs);
+  const hit = findTimestampIndexWithinCoverage(timestampsMs, params.targetEpochMs);
 
-  if (diffMs > MAX_TIME_DELTA_MS) {
+  if (!hit) {
     return { ...empty, summary: `Outside ${modelLabel} forecast horizon` };
   }
+  const { idx } = hit;
 
   const validIso = new Date(timestampsMs[idx]).toISOString();
 

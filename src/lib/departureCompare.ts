@@ -168,8 +168,19 @@ export interface DepartureOptionSummary {
   etdLocalAndUtc: string;
   band: PreviewBandLabel;
   headlineLimiter: string;
-  totalFlightMin: number;
-  totalFuelGal: number;
+  /** Route-wide wind-adjusted flight time (null when wind coverage is partial or unavailable). */
+  totalFlightMin: number | null;
+  /** Route-wide wind-adjusted fuel burn (null when wind coverage is partial or unavailable). */
+  totalFuelGal: number | null;
+  /** Separately labeled still-air planning estimate (never ranked against a wind-adjusted option). */
+  stillAirFlightMin: number;
+  stillAirFuelGal: number;
+  windCoverageStatus: 'complete' | 'partial' | 'unavailable';
+  validWindPoints: number;
+  totalWindPoints: number;
+  /** e.g. "Partial wind coverage · 1 of 2 points" when partial; null otherwise. */
+  windCoverageNotice: string | null;
+  windAdjustedTotalsAvailable: boolean;
   fuelWarningCount: number;
   hasNoWindEstimate: boolean;
   destGustCrosswindKt: number | null;
@@ -294,6 +305,20 @@ function buildSingleOptionSummary(params: {
     };
   });
 
+  const totalWindPoints = prelim.legs.length;
+  const validWindPoints = Object.values(legWinds).filter((w) => w.status === 'valid').length;
+  const windCoverageStatus: 'complete' | 'partial' | 'unavailable' =
+    totalWindPoints > 0 && validWindPoints === totalWindPoints
+      ? 'complete'
+      : validWindPoints > 0
+        ? 'partial'
+        : 'unavailable';
+  const windCoverageNotice =
+    windCoverageStatus === 'partial'
+      ? `Partial wind coverage · ${validWindPoints} of ${totalWindPoints} points`
+      : null;
+  const windAdjustedTotalsAvailable = windCoverageStatus === 'complete';
+
   const destEval = assessment.stations[assessment.stations.length - 1];
   const forecastGapCount =
     navLog.windUnavailableCount +
@@ -308,8 +333,15 @@ function buildSingleOptionSummary(params: {
     etdLocalAndUtc: fmt.combined,
     band: assessment.band,
     headlineLimiter: assessment.headlineLimiter,
-    totalFlightMin: navLog.totalFlightMin,
-    totalFuelGal: navLog.totalFuelGal,
+    totalFlightMin: windAdjustedTotalsAvailable ? navLog.totalFlightMin : null,
+    totalFuelGal: windAdjustedTotalsAvailable ? navLog.totalFuelGal : null,
+    stillAirFlightMin: prelim.totalFlightMin,
+    stillAirFuelGal: prelim.totalFuelGal,
+    windCoverageStatus,
+    validWindPoints,
+    totalWindPoints,
+    windCoverageNotice,
+    windAdjustedTotalsAvailable,
     fuelWarningCount: navLog.fuelWarningCount,
     hasNoWindEstimate: navLog.hasNoWindEstimate,
     destGustCrosswindKt: destEval?.bestRunway.gustCrosswindKt ?? null,
@@ -383,9 +415,11 @@ export function buildDepartureComparison(params: {
           `Wind coverage: ${a.windStatus === 'valid' ? 'available' : 'unavailable'} → ${b.windStatus === 'valid' ? 'available' : 'unavailable'}`,
         );
       }
-      const dFuel = Math.round((b.fuelGal - a.fuelGal) * 10) / 10;
-      if (Math.abs(dFuel) >= 0.5) {
-        changes.push(`Fuel: ${a.fuelGal}g → ${b.fuelGal}g (${dFuel > 0 ? `+${dFuel}` : dFuel}g)`);
+      if (a.windStatus === 'valid' && b.windStatus === 'valid') {
+        const dFuel = Math.round((b.fuelGal - a.fuelGal) * 10) / 10;
+        if (Math.abs(dFuel) >= 0.5) {
+          changes.push(`Fuel: ${a.fuelGal}g → ${b.fuelGal}g (${dFuel > 0 ? `+${dFuel}` : dFuel}g)`);
+        }
       }
     }
     return {
@@ -398,13 +432,33 @@ export function buildDepartureComparison(params: {
   });
 
   const summaryNotes: string[] = [];
-  const dMin = optionB.totalFlightMin - optionA.totalFlightMin;
-  if (Math.abs(dMin) >= 3) {
-    summaryNotes.push(`Flight time: ${dMin > 0 ? `+${dMin}` : dMin} min in Option B`);
-  }
-  const dFuelTotal = Math.round((optionB.totalFuelGal - optionA.totalFuelGal) * 10) / 10;
-  if (Math.abs(dFuelTotal) >= 0.5) {
-    summaryNotes.push(`Est. fuel: ${dFuelTotal > 0 ? `+${dFuelTotal}` : dFuelTotal} gal in Option B`);
+  if (
+    optionA.windAdjustedTotalsAvailable &&
+    optionB.windAdjustedTotalsAvailable &&
+    optionA.totalFlightMin != null &&
+    optionB.totalFlightMin != null &&
+    optionA.totalFuelGal != null &&
+    optionB.totalFuelGal != null
+  ) {
+    const dMin = optionB.totalFlightMin - optionA.totalFlightMin;
+    if (Math.abs(dMin) >= 3) {
+      summaryNotes.push(`Flight time: ${dMin > 0 ? `+${dMin}` : dMin} min in Option B`);
+    }
+    const dFuelTotal = Math.round((optionB.totalFuelGal - optionA.totalFuelGal) * 10) / 10;
+    if (Math.abs(dFuelTotal) >= 0.5) {
+      summaryNotes.push(`Est. fuel: ${dFuelTotal > 0 ? `+${dFuelTotal}` : dFuelTotal} gal in Option B`);
+    }
+  } else {
+    if (optionA.windCoverageNotice) {
+      summaryNotes.push(`${optionA.label}: ${optionA.windCoverageNotice} (route wind totals withheld)`);
+    } else if (!optionA.windAdjustedTotalsAvailable) {
+      summaryNotes.push(`${optionA.label}: Wind unavailable (route wind totals withheld)`);
+    }
+    if (optionB.windCoverageNotice) {
+      summaryNotes.push(`${optionB.label}: ${optionB.windCoverageNotice} (route wind totals withheld)`);
+    } else if (!optionB.windAdjustedTotalsAvailable) {
+      summaryNotes.push(`${optionB.label}: Wind unavailable (route wind totals withheld)`);
+    }
   }
   if (optionA.destGustCrosswindKt !== optionB.destGustCrosswindKt) {
     const aG = optionA.destGustCrosswindKt != null ? `${optionA.destGustCrosswindKt} kt` : 'none';

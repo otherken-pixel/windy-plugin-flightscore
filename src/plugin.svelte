@@ -11,6 +11,7 @@
     computeTailwindKt,
     computeTrueCourseDeg,
     extractRouteAveragedWinds,
+    extractRouteAveragedWindsWithCoverage,
     type AltitudeOptionRow,
   } from './lib/altitudeOptimizer';
   import {
@@ -133,6 +134,10 @@
     type ExplicitStopType,
     type RouteStopEntry,
   } from './lib/routeStops';
+  import {
+    RouteRequestTracker,
+    type RouteRequestTicket,
+  } from './lib/routeRequestState';
   import {
     buildInvalidatedLegWinds,
     serializeWindRequestKey,
@@ -292,7 +297,9 @@
   let profileClickStatus: string | null = null;
   let modelAgreement: ModelAgreementSummary | null = null;
   let loading = false;
-  let routeFetchSeq = 0;
+  const routeTracker = new RouteRequestTracker();
+  let activeRouteTicket: RouteRequestTicket | null = null;
+  let altitudeWindCoverageNotice: string | null = null;
   let errorMsg: string | null = null;
   let missingRouteStations: string[] = [];
   let corridorFeeds: CorridorFeedsState = createIdleCorridorFeeds();
@@ -1218,7 +1225,9 @@
         forecastData: r.fcst,
         targetEpochMs: r.ptTargetMs,
       }));
-      const allWindSamples = extractRouteAveragedWinds(routePointForecasts, ladderWithCruise);
+      const windCoverage = extractRouteAveragedWindsWithCoverage(routePointForecasts, ladderWithCruise);
+      altitudeWindCoverageNotice = windCoverage.notice;
+      const allWindSamples = windCoverage.samples;
       const ladderWindSamples = allWindSamples.filter((s) => faaLadder.includes(s.altitudeFt));
       altitudeOptions = allWindSamples.length
         ? computeAltitudeOptions({
@@ -1467,6 +1476,8 @@
   }
 
   function clearRouteResults(): void {
+    routeTracker.invalidate();
+    activeRouteTicket = null;
     weatherData = null;
     stationModelForecasts = {};
     cachedLegMidForecasts = [];
@@ -1481,6 +1492,7 @@
     navLog = null;
     windowSlots = [];
     altitudeOptions = [];
+    altitudeWindCoverageNotice = null;
     sweetSpot = null;
     verticalProfile = null;
     departureComparison = null;
@@ -1498,12 +1510,11 @@
     const codes = currentRouteCodes();
     if (!codes.length) {
       clearRouteResults();
+      loading = false;
       errorMsg = 'Enter at least one valid ICAO airport code.';
       return;
     }
     const requestedRouteKey = codes.join('>');
-    const seq = ++routeFetchSeq;
-    loading = true;
     errorMsg = null;
     stopSimulation();
     simProgressPct = 0;
@@ -1513,9 +1524,12 @@
     if (loadedRouteKey && requestedRouteKey !== loadedRouteKey) {
       clearRouteResults();
     }
+    const ticket = routeTracker.begin(codes);
+    activeRouteTicket = ticket;
+    loading = true;
     try {
       const nextWeather = await fetchRouteWeather(codes);
-      if (seq !== routeFetchSeq) return;
+      if (!routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) return;
       weatherData = nextWeather;
       loadedRouteKey = requestedRouteKey;
       hazardsData = null;
@@ -1558,10 +1572,10 @@
           sigmet: createLoadingFeed(),
           alternates: createLoadingFeed(),
         };
-        void loadCorridorHazardsForBbox(bbox, seq);
+        void loadCorridorHazardsForBbox(bbox, ticket);
         void fetchCorridorAlternates(bbox)
           .then((alts) => {
-            if (seq !== routeFetchSeq) return;
+            if (!routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) return;
             rawAlternateCandidates = alts.alternates ?? [];
             vfrAlternates = selectVfrBailoutAlternates({
               candidates: rawAlternateCandidates,
@@ -1584,7 +1598,7 @@
             }
           })
           .catch((err) => {
-            if (seq !== routeFetchSeq) return;
+            if (!routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) return;
             corridorFeeds = {
               ...corridorFeeds,
               alternates: createErrorFeed(
@@ -1596,11 +1610,11 @@
         corridorFeeds = createIdleCorridorFeeds();
       }
     } catch (err) {
-      if (seq === routeFetchSeq) {
+      if (routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) {
         errorMsg = err instanceof Error ? err.message : 'Unable to fetch official weather.';
       }
     } finally {
-      if (seq === routeFetchSeq) {
+      if (routeTracker.isCurrent(ticket)) {
         loading = false;
       }
     }
@@ -1608,7 +1622,7 @@
 
   async function loadCorridorHazardsForBbox(
     bbox: { minLat: number; minLon: number; maxLat: number; maxLon: number },
-    seq: number,
+    ticket: RouteRequestTicket,
   ): Promise<void> {
     corridorFeeds = {
       ...corridorFeeds,
@@ -1618,7 +1632,7 @@
     };
     try {
       const haz = await fetchCorridorHazards(bbox);
-      if (seq !== routeFetchSeq) return;
+      if (!routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) return;
       hazardsData = haz;
       const resolved = resolveHazardFeedsFromResponse(haz);
       corridorFeeds = { ...corridorFeeds, ...resolved };
@@ -1631,7 +1645,7 @@
       }
       renderMapOverlay(false);
     } catch (err) {
-      if (seq !== routeFetchSeq) return;
+      if (!routeTracker.isCurrent(ticket, currentRouteCodes().join('>'))) return;
       hazardsData = null;
       const resolved = resolveHazardFeedsFromResponse(
         null,
@@ -1645,8 +1659,8 @@
   function handleRetryCorridorHazards(): void {
     const coords = currentRouteCoords();
     const bbox = computeCorridorBbox(coords, 1.0);
-    if (!bbox) return;
-    void loadCorridorHazardsForBbox(bbox, routeFetchSeq);
+    if (!bbox || !activeRouteTicket || !routeTracker.isCurrent(activeRouteTicket)) return;
+    void loadCorridorHazardsForBbox(bbox, activeRouteTicket);
   }
 
   function handleSelectLegFocus(idx: number | null): void {
@@ -2402,7 +2416,7 @@
     </div>
     {#if routeInputsDirty}
       <p class="fs-note fs-warn">
-        Showing previous route — press Analyze to load {pendingRouteCodes.join(' → ')}
+        Showing previous route — press Check Route Weather to load {pendingRouteCodes.join(' → ')}
       </p>
     {/if}
     {#if planEtdDisplay}
@@ -2414,7 +2428,12 @@
         <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
       </div>
     {:else if errorMsg}
-      <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
+      <div class="fs-section-head">
+        <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
+        <button type="button" class="fs-chip" disabled={loading} on:click={() => void refreshWeather()}>
+          Retry
+        </button>
+      </div>
     {/if}
     {#if missingRouteStations.length}
       <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
@@ -2993,10 +3012,18 @@
               <strong class="fs-mono">{departureComparison.optionA.label}</strong>
               <span class="fs-mono fs-note">{departureComparison.optionA.etdLocalAndUtc}</span>
               <span class="fs-band-pill" data-band={departureComparison.optionA.band}>{departureComparison.optionA.band}</span>
-              <span class="fs-mono fs-note">
-                {Math.floor(departureComparison.optionA.totalFlightMin / 60)}h{String(departureComparison.optionA.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionA.totalFuelGal}g
-                {#if departureComparison.optionA.hasNoWindEstimate} (No-wind est.){/if}
-              </span>
+              {#if departureComparison.optionA.windAdjustedTotalsAvailable && departureComparison.optionA.totalFlightMin != null && departureComparison.optionA.totalFuelGal != null}
+                <span class="fs-mono fs-note">
+                  {Math.floor(departureComparison.optionA.totalFlightMin / 60)}h{String(departureComparison.optionA.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionA.totalFuelGal}g
+                </span>
+              {:else}
+                <span class="fs-note fs-warn">
+                  {departureComparison.optionA.windCoverageNotice ?? 'Wind unavailable'}
+                </span>
+                <span class="fs-mono fs-note">
+                  Still-air est.: {Math.floor(departureComparison.optionA.stillAirFlightMin / 60)}h{String(departureComparison.optionA.stillAirFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionA.stillAirFuelGal}g
+                </span>
+              {/if}
               {#if departureComparison.optionA.destGustCrosswindKt != null}
                 <span class="fs-mono fs-note">Dest G XW: {departureComparison.optionA.destGustCrosswindKt} kt</span>
               {/if}
@@ -3009,10 +3036,18 @@
               <strong class="fs-mono">{departureComparison.optionB.label}</strong>
               <span class="fs-mono fs-note">{departureComparison.optionB.etdLocalAndUtc}</span>
               <span class="fs-band-pill" data-band={departureComparison.optionB.band}>{departureComparison.optionB.band}</span>
-              <span class="fs-mono fs-note">
-                {Math.floor(departureComparison.optionB.totalFlightMin / 60)}h{String(departureComparison.optionB.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionB.totalFuelGal}g
-                {#if departureComparison.optionB.hasNoWindEstimate} (No-wind est.){/if}
-              </span>
+              {#if departureComparison.optionB.windAdjustedTotalsAvailable && departureComparison.optionB.totalFlightMin != null && departureComparison.optionB.totalFuelGal != null}
+                <span class="fs-mono fs-note">
+                  {Math.floor(departureComparison.optionB.totalFlightMin / 60)}h{String(departureComparison.optionB.totalFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionB.totalFuelGal}g
+                </span>
+              {:else}
+                <span class="fs-note fs-warn">
+                  {departureComparison.optionB.windCoverageNotice ?? 'Wind unavailable'}
+                </span>
+                <span class="fs-mono fs-note">
+                  Still-air est.: {Math.floor(departureComparison.optionB.stillAirFlightMin / 60)}h{String(departureComparison.optionB.stillAirFlightMin % 60).padStart(2, '0')}m · {departureComparison.optionB.stillAirFuelGal}g
+                </span>
+              {/if}
               {#if departureComparison.optionB.destGustCrosswindKt != null}
                 <span class="fs-mono fs-note">Dest G XW: {departureComparison.optionB.destGustCrosswindKt} kt</span>
               {/if}
@@ -3272,7 +3307,7 @@
     </div>
   {/if}
 
-  {#if altitudeOptions.length}
+  {#if altitudeOptions.length || altitudeWindCoverageNotice}
     <div class="fs-card">
       <div class="fs-section-head">
         <button type="button" class="fs-collapse-btn" on:click={() => toggleSection('altitude')}>
@@ -3280,29 +3315,35 @@
         </button>
       </div>
       {#if openSections.altitude}
-        <div class="fs-alt-table">
-          {#each altitudeOptions as row}
-            <button
-              type="button"
-              class="fs-alt-row"
-              class:fs-alt-row--active={row.altitudeFt === cruiseAltFt}
-              title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With 45m reserve: ${row.totalWithReserveGal} gal` : ''}
-              on:click={() => handleSelectAltitudeRow(row)}
-            >
-              <span class="fs-mono fs-alt-ft">{formatFlightLevelOrFt(row.altitudeFt)}</span>
-              <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
-                {row.groundspeedKt}kt ({row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt})
-              </span>
-              <span class="fs-mono">
-                {Math.floor(row.eteMinutes / 60)}h{String(row.eteMinutes % 60).padStart(2, '0')}m{#if row.isFastest}★{/if}
-              </span>
-              <span class="fs-mono">
-                {row.tripFuelGal != null ? `${row.tripFuelGal}g` : `${row.windSpeedKt}kt`}
-              </span>
-            </button>
-          {/each}
-        </div>
-        <p class="fs-note">Fuel shows trip burn; hover row for +45m reserve total.</p>
+        {#if altitudeWindCoverageNotice}
+          <p class="fs-note fs-warn">
+            {altitudeWindCoverageNotice} — route-wide altitude groundspeed, time, fuel, and fastest-altitude ranking withheld; verified per-leg winds remain in the NavLog.
+          </p>
+        {:else}
+          <div class="fs-alt-table">
+            {#each altitudeOptions as row}
+              <button
+                type="button"
+                class="fs-alt-row"
+                class:fs-alt-row--active={row.altitudeFt === cruiseAltFt}
+                title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With 45m reserve: ${row.totalWithReserveGal} gal` : ''}
+                on:click={() => handleSelectAltitudeRow(row)}
+              >
+                <span class="fs-mono fs-alt-ft">{formatFlightLevelOrFt(row.altitudeFt)}</span>
+                <span class="fs-mono" class:fs-tw={row.tailwindKt > 0} class:fs-hw={row.tailwindKt < 0}>
+                  {row.groundspeedKt}kt ({row.tailwindKt >= 0 ? `+${row.tailwindKt}` : row.tailwindKt})
+                </span>
+                <span class="fs-mono">
+                  {Math.floor(row.eteMinutes / 60)}h{String(row.eteMinutes % 60).padStart(2, '0')}m{#if row.isFastest}★{/if}
+                </span>
+                <span class="fs-mono">
+                  {row.tripFuelGal != null ? `${row.tripFuelGal}g` : `${row.windSpeedKt}kt`}
+                </span>
+              </button>
+            {/each}
+          </div>
+          <p class="fs-note">Fuel shows trip burn; hover row for +45m reserve total.</p>
+        {/if}
       {/if}
     </div>
   {/if}

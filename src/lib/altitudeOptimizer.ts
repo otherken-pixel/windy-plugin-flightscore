@@ -207,18 +207,50 @@ export function extractWindyPointWinds(
   return samples;
 }
 
+export interface RouteWindCoverageResult {
+  samples: WindVectorSample[];
+  validPoints: number;
+  totalPoints: number;
+  status: 'complete' | 'partial' | 'unavailable';
+  /** Human-readable notice when coverage is partial (e.g. "Partial wind coverage · 2 of 3 points"). */
+  notice: string | null;
+}
+
 /**
  * Average U/V wind vectors across multiple sampled points along a route (each evaluated at its
- * own progressive enroute time) for every candidate cruise altitude.
+ * own progressive enroute time) for every candidate cruise altitude, while tracking coverage.
+ *
+ * If ANY required point lacks usable winds, whole-route averaged samples are withheld (`samples: []`)
+ * and `status: 'partial'` with `notice: "Partial wind coverage · X of Y points"` is returned so
+ * callers never present partial wind coverage as a complete whole-route estimate or fastest-altitude ranking.
  */
-export function extractRouteAveragedWinds(
+export function extractRouteAveragedWindsWithCoverage(
   pointForecasts: ReadonlyArray<{ forecastData: unknown; targetEpochMs: number }>,
   candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
-): WindVectorSample[] {
+): RouteWindCoverageResult {
+  const totalPoints = pointForecasts.length;
+  if (totalPoints === 0) {
+    return { samples: [], validPoints: 0, totalPoints: 0, status: 'unavailable', notice: null };
+  }
+
   const perPointLevels = pointForecasts
     .map((p) => extractAvailableUvLevels(p.forecastData, p.targetEpochMs))
     .filter((lvls) => lvls.length > 0);
-  if (!perPointLevels.length) return [];
+  const validPoints = perPointLevels.length;
+
+  if (validPoints === 0) {
+    return { samples: [], validPoints: 0, totalPoints, status: 'unavailable', notice: null };
+  }
+
+  if (validPoints < totalPoints) {
+    return {
+      samples: [],
+      validPoints,
+      totalPoints,
+      status: 'partial',
+      notice: `Partial wind coverage · ${validPoints} of ${totalPoints} points`,
+    };
+  }
 
   const samples: WindVectorSample[] = [];
   for (const altFt of candidateAltitudes) {
@@ -239,7 +271,19 @@ export function extractRouteAveragedWinds(
       windSpeedKt: speedKt,
     });
   }
-  return samples;
+  return { samples, validPoints, totalPoints, status: 'complete', notice: null };
+}
+
+/**
+ * Average U/V wind vectors across multiple sampled points along a route (each evaluated at its
+ * own progressive enroute time) for every candidate cruise altitude.
+ * Returns `[]` if ANY required point lacks usable winds (fail-closed on partial coverage).
+ */
+export function extractRouteAveragedWinds(
+  pointForecasts: ReadonlyArray<{ forecastData: unknown; targetEpochMs: number }>,
+  candidateAltitudes: readonly number[] = CANDIDATE_CRUISE_ALTITUDES,
+): WindVectorSample[] {
+  return extractRouteAveragedWindsWithCoverage(pointForecasts, candidateAltitudes).samples;
 }
 
 /** Compute tailwind (+)/headwind (-) in kt for a single wind sample along `trueCourseDeg`. */

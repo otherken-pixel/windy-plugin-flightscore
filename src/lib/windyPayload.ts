@@ -127,8 +127,12 @@ export function findNearestTimestampIndex(
 }
 
 /**
- * Find the nearest forecast timestamp index ONLY if it falls within `maxDeltaMs` of
- * `targetEpochMs`. Returns `null` when the target time is outside forecast coverage.
+ * Find the nearest forecast timestamp index ONLY if:
+ * 1. `targetEpochMs` falls within `[firstTs, lastTs]` (inclusive of exact endpoints; never extends
+ *    before the first or after the last forecast sample), AND
+ * 2. The nearest sample inside that window is within `maxDeltaMs` (catches interior gaps).
+ *
+ * Returns `null` when the target time is outside forecast coverage or falls in an interior gap.
  */
 export function findTimestampIndexWithinCoverage(
   timestampsMs: number[],
@@ -136,6 +140,13 @@ export function findTimestampIndexWithinCoverage(
   maxDeltaMs: number = MAX_FORECAST_TIME_DELTA_MS,
 ): { idx: number; diffMs: number } | null {
   if (!timestampsMs.length || !Number.isFinite(targetEpochMs)) return null;
+  let minTs = timestampsMs[0];
+  let maxTs = timestampsMs[0];
+  for (let i = 1; i < timestampsMs.length; i++) {
+    if (timestampsMs[i] < minTs) minTs = timestampsMs[i];
+    if (timestampsMs[i] > maxTs) maxTs = timestampsMs[i];
+  }
+  if (targetEpochMs < minTs || targetEpochMs > maxTs) return null;
   const hit = findNearestTimestampIndex(timestampsMs, targetEpochMs);
   if (hit.diffMs > maxDeltaMs) return null;
   return hit;

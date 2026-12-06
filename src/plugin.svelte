@@ -88,11 +88,15 @@
     fetchRouteWeather,
     fetchSharedRoute,
     findNearestAirports,
+    searchNavPoints,
     type CorridorAlternateCandidate,
     type CorridorHazardsResponse,
+    type NavSearchFilter,
+    type NavSearchHit,
     type RouteWeatherResponse,
   } from './lib/flightScoreApi';
   import { buildFlightSimStep, type FlightSimStep } from './lib/flightSimulation';
+  import { PlaybackController } from './lib/playbackController';
   import {
     compareModelSnapshots,
     COMPARISON_MODELS,
@@ -131,10 +135,13 @@
   } from './lib/routeGeo';
   import {
     createStopId,
+    isFlyOverOnlyPointType,
     parseStopCodes,
     reconcileStopEntries,
+    updateStopEntryConfirmedFuel,
     updateStopEntryType,
     type ExplicitStopType,
+    type PointType,
     type RouteStopEntry,
   } from './lib/routeStops';
   import {
@@ -272,7 +279,17 @@
     }
   }
 
-  let pickOnMapMode = false;
+  let pickOnMapMode: 'off' | 'airport' | 'pin' = 'off';
+  let pendingPinConfirm: { lat: number; lon: number; label: string } | null = null;
+  let showAddWaypoint = false;
+  let wpSearchQuery = '';
+  let wpSearchFilter: NavSearchFilter = 'all';
+  let wpSearchLoading = false;
+  let wpSearchError: string | null = null;
+  let wpSearchOffline = false;
+  let wpSearchResults: NavSearchHit[] = [];
+  let wpSearchDone = false;
+  let pendingSavedFlightImport: SavedFlightItem | null = null;
   let showHazardsOnMap = true;
   let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
@@ -324,12 +341,12 @@
   let verticalProfile: VerticalProfileModel | null = null;
   let totalDistNm = 0;
 
-  // Simulate Flight animation state
+  // Simulate Flight animation state (single-owner PlaybackController, PB-01..PB-03)
   let simPlaying = false;
   let simProgressPct = 0;
   let simStep: FlightSimStep | null = null;
-  let simTimer: ReturnType<typeof setInterval> | null = null;
   let simAircraftMarker: WindyLeafletLayer | null = null;
+  const playback = new PlaybackController();
 
   let showMinimums = false;
   let minimums: LocalPersonalMinimums = loadLocalMinimums();
@@ -348,7 +365,16 @@
   let fsRemoteMinimums: RemotePersonalMinimums | null = null;
   let fsMinimumsSyncedMsg: string | null = null;
   let cleanupPopupListener: (() => void) | null = null;
-  let customWaypoints: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [];
+  let customWaypoints: Array<{
+    icao: string;
+    lat: number;
+    lon: number;
+    afterIcaoIndex: number;
+    pointType?: PointType;
+    label?: string;
+    sourceId?: string;
+    provenance?: string;
+  }> = [];
 
   // Shared-brief import
   let showSharedImport = false;
@@ -444,13 +470,31 @@
   }
 
   function stopSimulation(): void {
-    const wasPlaying = simPlaying;
+    const wasPlaying = simPlaying || playback.isPlaying;
+    playback.stop();
     simPlaying = false;
-    if (simTimer) {
-      clearInterval(simTimer);
-      simTimer = null;
-    }
     if (wasPlaying) renderMapOverlay(false);
+  }
+
+  function handleResetSimToPlan(): void {
+    playback.resetToPlan(() => {
+      simPlaying = false;
+      simProgressPct = 0;
+      simStep = null;
+      clearSimMarker();
+      renderMapOverlay(false);
+    });
+    const iso = currentEtdIso();
+    if (iso && Number.isFinite(Date.parse(iso))) {
+      store.set('timestamp', Date.parse(iso));
+    }
+  }
+
+  function handleSwitchTab(nextTab: PanelTab): void {
+    if (activeTab === 'review' && nextTab !== 'review' && (simPlaying || playback.isPlaying)) {
+      stopSimulation();
+    }
+    activeTab = nextTab;
   }
 
   function fitMapToCoords(coords: RouteCoordPoint[]): void {
@@ -507,7 +551,7 @@
     routeLayers = [];
   }
 
-  function syncStopEntriesFromInput(defaultNewType: 'fuel-stop' | 'unconfirmed' = 'fuel-stop'): RouteStopEntry[] {
+  function syncStopEntriesFromInput(defaultNewType: ExplicitStopType = 'fly-over'): RouteStopEntry[] {
     const codes = parseStopCodes(stopsInput);
     stopEntries = reconcileStopEntries(stopEntries, codes, defaultNewType);
     return stopEntries;
@@ -532,7 +576,10 @@
     legWinds = buildInvalidatedLegWinds(Math.max(0, coords.length - 1), 'loading');
   }
 
-  function updateSimAtProgress(pct: number): void {
+  function updateSimAtProgress(pct: number, expectedSessionId?: number): void {
+    if (expectedSessionId != null && !playback.isCurrentSession(expectedSessionId)) {
+      return;
+    }
     simProgressPct = Math.min(100, Math.max(0, Math.round(pct)));
     const coords = currentRouteCoords();
     if (coords.length < 2) return;
@@ -550,6 +597,9 @@
       navLogLegs: navLog?.legs,
     });
     if (!step) return;
+    if (expectedSessionId != null && !playback.isCurrentSession(expectedSessionId)) {
+      return;
+    }
     simStep = step;
     store.set('timestamp', step.simEpochMs);
 
@@ -567,7 +617,7 @@
   }
 
   function handleToggleSimPlay(): void {
-    if (simPlaying) {
+    if (simPlaying || playback.isPlaying) {
       stopSimulation();
       return;
     }
@@ -575,15 +625,20 @@
     if (coords.length < 2) return;
     simPlaying = true;
     renderMapOverlay(false);
-    if (simProgressPct >= 100) simProgressPct = 0;
-    updateSimAtProgress(simProgressPct);
-    simTimer = setInterval(() => {
-      if (simProgressPct >= 100) {
-        stopSimulation();
-        return;
-      }
-      updateSimAtProgress(simProgressPct + 10);
-    }, 900);
+    const startPct = simProgressPct >= 100 ? 0 : simProgressPct;
+    playback.start({
+      startPct,
+      stepPct: 10,
+      intervalMs: 900,
+      onFrame: (progressPct, sessionId) => {
+        updateSimAtProgress(progressPct, sessionId);
+      },
+      onStop: () => {
+        const wasPlaying = simPlaying;
+        simPlaying = false;
+        if (wasPlaying) renderMapOverlay(false);
+      },
+    });
   }
 
   function renderMapOverlay(fitToRoute = false): void {
@@ -1732,6 +1787,147 @@
     recomputeAssessment(false);
   }
 
+  function handleSelectStopIntentChange(stopId: string, rawVal: string): void {
+    const valid: ExplicitStopType[] = ['fly-over', 'landing', 'fuel-stop', 'overnight'];
+    if ((valid as string[]).includes(rawVal)) {
+      handleSetStopType(stopId, rawVal as ExplicitStopType);
+    }
+  }
+
+  function handleConfirmedFuelInput(stopId: string, rawVal: string): void {
+    const trimmed = rawVal.trim();
+    const parsed = trimmed === '' ? null : Number(trimmed);
+    const fuelGal = parsed != null && Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 10) / 10 : null;
+    stopEntries = updateStopEntryConfirmedFuel(stopEntries, stopId, fuelGal);
+    recentRoutes = rememberRecentRoute({
+      dep: depInput,
+      dest: destInput,
+      stops: stopsInput,
+      stopEntries,
+      cruiseAltFt,
+      flightRules,
+      tasKt,
+      gph,
+    });
+    recomputeAssessment(false);
+  }
+
+  function handleMoveStop(index: number, delta: -1 | 1): void {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= stopEntries.length) return;
+    const copy = [...stopEntries];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(nextIdx, 0, moved);
+    stopEntries = copy;
+    stopsInput = stopEntries.map((e) => e.code).join(', ');
+    recomputeAssessment(false);
+  }
+
+  function handleRemoveStop(stopId: string): void {
+    stopEntries = stopEntries.filter((e) => e.id !== stopId);
+    stopsInput = stopEntries.map((e) => e.code).join(', ');
+    recomputeAssessment(false);
+  }
+
+  function handleRemoveCustomWaypoint(index: number): void {
+    customWaypoints = customWaypoints.filter((_, idx) => idx !== index);
+    recomputeAssessment(false);
+  }
+
+  function handleSetWpSearchFilter(next: NavSearchFilter): void {
+    wpSearchFilter = next;
+    wpSearchDone = false;
+    wpSearchError = null;
+    wpSearchOffline = false;
+    if (wpSearchQuery.trim().length >= 2) {
+      void handleSearchWaypoints();
+    }
+  }
+
+  async function handleSearchWaypoints(): Promise<void> {
+    const q = wpSearchQuery.trim();
+    if (!q) return;
+    wpSearchLoading = true;
+    wpSearchError = null;
+    wpSearchOffline = false;
+    wpSearchDone = false;
+    const routeCoords = weatherData ? currentRouteCoords() : [];
+    const anchor = routeCoords.length ? routeCoords[Math.floor(routeCoords.length / 2)] : null;
+    const res = await searchNavPoints(
+      q,
+      wpSearchFilter,
+      anchor ? { lat: anchor.lat, lon: anchor.lon } : null,
+    );
+    wpSearchLoading = false;
+    wpSearchDone = true;
+    if (res.status !== 'ok') {
+      wpSearchResults = [];
+      wpSearchOffline = res.status === 'offline';
+      wpSearchError = res.error ?? 'Lookup unavailable.';
+      return;
+    }
+    wpSearchResults = res.results;
+  }
+
+  function handleAddSearchHit(hit: NavSearchHit): void {
+    const ident = (hit.ident || hit.id).toUpperCase();
+    if (hit.pointType === 'airport') {
+      const nextEntry: RouteStopEntry = {
+        id: createStopId(ident),
+        code: ident,
+        pointType: 'airport',
+        type: 'fly-over',
+        lat: hit.lat,
+        lon: hit.lon,
+        label: hit.name,
+        sourceId: hit.id,
+        provenance: hit.source,
+      };
+      stopEntries = [...syncStopEntriesFromInput('fly-over'), nextEntry];
+      stopsInput = stopEntries.map((e) => e.code).join(', ');
+    } else {
+      const afterIdx = parseStopCodes(stopsInput).length;
+      customWaypoints = [
+        ...customWaypoints,
+        {
+          icao: ident,
+          lat: hit.lat,
+          lon: hit.lon,
+          afterIcaoIndex: afterIdx,
+          pointType: 'fix',
+          label: hit.name,
+          sourceId: hit.id,
+          provenance: hit.source,
+        },
+      ];
+    }
+    wpSearchQuery = '';
+    wpSearchResults = [];
+    wpSearchDone = false;
+    showAddWaypoint = false;
+    recomputeAssessment(false);
+  }
+
+  function handleConfirmCoordinatePin(): void {
+    if (!pendingPinConfirm) return;
+    const afterIdx = parseStopCodes(stopsInput).length;
+    customWaypoints = [
+      ...customWaypoints,
+      {
+        icao: pendingPinConfirm.label,
+        lat: pendingPinConfirm.lat,
+        lon: pendingPinConfirm.lon,
+        afterIcaoIndex: afterIdx,
+        pointType: 'coordinate',
+        label: pendingPinConfirm.label,
+        provenance: 'map-pin',
+      },
+    ];
+    pendingPinConfirm = null;
+    pickOnMapMode = 'off';
+    recomputeAssessment(false);
+  }
+
   function handleSwapRoute(): void {
     const prevDep = depInput;
     depInput = destInput;
@@ -1888,14 +2084,40 @@
   async function handleSelectSavedFlight(flightId: string): Promise<void> {
     fsSelectedFlightId = flightId;
     const f = fsSavedFlights.find((item) => item.id === flightId);
-    if (!f) return;
+    if (!f) {
+      pendingSavedFlightImport = null;
+      return;
+    }
+    const hasExistingRoute = Boolean(
+      weatherData || parseStopCodes(stopsInput).length > 0 || customWaypoints.length > 0,
+    );
+    if (hasExistingRoute) {
+      pendingSavedFlightImport = f;
+      return;
+    }
+    await applySavedFlightImport(f);
+  }
 
+  async function applySavedFlightImport(f: SavedFlightItem): Promise<void> {
+    pendingSavedFlightImport = null;
+    stopSimulation();
     depInput = f.dep;
     destInput = f.arr;
-    const { icaoStops, customCoords } = splitSavedFlightWaypoints(f.wps ?? []);
+    const { icaoStops, customCoords, importedIntents } = splitSavedFlightWaypoints(f.wps ?? []);
     stopsInput = icaoStops.join(', ');
     customWaypoints = customCoords;
-    syncStopEntriesFromInput();
+    stopEntries = icaoStops.map((code) => {
+      const meta = importedIntents[code];
+      return {
+        id: createStopId(code),
+        code,
+        pointType: 'airport',
+        type: meta?.stopIntent ?? 'unconfirmed',
+        confirmedFuelAddedGal: meta?.confirmedFuelAddedGal ?? null,
+        sourceId: meta?.sourceId,
+        provenance: meta?.provenance ?? 'flightscore-import',
+      };
+    });
     flightRules = f.flightRules === 'IFR' ? 'IFR' : 'VFR';
     if (f.cruiseAltFt != null && Number.isFinite(f.cruiseAltFt) && f.cruiseAltFt >= 500) {
       cruiseAltFt = Math.round(f.cruiseAltFt);
@@ -2062,14 +2284,14 @@
   }
 
   function handleStepSim(deltaMin: number): void {
-    stopSimulation();
     const totalMin = Math.max(
       15,
       navLog?.totalFlightMin || Math.round((totalDistNm / Math.max(55, tasKt)) * 60),
     );
     const deltaPct = (deltaMin / totalMin) * 100;
     const nextPct = Math.max(0, Math.min(100, Math.round((simProgressPct + deltaPct) / 5) * 5));
-    updateSimAtProgress(nextPct);
+    simPlaying = false;
+    playback.scrubTo(nextPct, (pct) => updateSimAtProgress(pct));
   }
 
   function handlePanToCoords(lat: number, lon: number): void {
@@ -2123,7 +2345,19 @@
   }
 
   async function onMapSingleClick(ev: SingleClickEvent): Promise<void> {
-    if (!pickOnMapMode) return;
+    if (pickOnMapMode === 'off') return;
+    if (pickOnMapMode === 'pin') {
+      const lat = Math.round(ev.lat * 10000) / 10000;
+      const lon = Math.round(ev.lon * 10000) / 10000;
+      const ns = lat >= 0 ? 'N' : 'S';
+      const ew = lon >= 0 ? 'E' : 'W';
+      pendingPinConfirm = {
+        lat,
+        lon,
+        label: `${Math.abs(lat).toFixed(2)}${ns}/${Math.abs(lon).toFixed(2)}${ew}`,
+      };
+      return;
+    }
     try {
       const nearby = await findNearestAirports(ev.lat, ev.lon, 30);
       if (!nearby.length) {
@@ -2142,9 +2376,20 @@
           picked !== depInput.trim().toUpperCase() &&
           picked !== destInput.trim().toUpperCase()
         ) {
-          stopsInput = [...existingStops, picked].slice(0, 4).join(', ');
+          stopEntries = [
+            ...syncStopEntriesFromInput('fly-over'),
+            {
+              id: createStopId(picked),
+              code: picked,
+              pointType: 'airport',
+              type: 'fly-over',
+              provenance: 'map-nearby-airport',
+            },
+          ];
+          stopsInput = stopEntries.map((e) => e.code).join(', ');
         }
       }
+      pickOnMapMode = 'off';
       await refreshWeather();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Nearest airport lookup failed.';
@@ -2528,7 +2773,7 @@
   });
 
   onDestroy(() => {
-    stopSimulation();
+    playback.dispose();
     if (cleanupPopupListener) cleanupPopupListener();
     store.off('level', onLevelChange);
     store.off('timestamp', onTimestampChange);
@@ -2622,13 +2867,24 @@
       </div>
     {/if}
 
+    {#if simPlaying}
+      <div class="fs-playback-bar" role="status" aria-live="polite">
+        <span class="fs-mono fs-note">
+          Playback active · {simProgressPct}%{#if simStep} · {new Date(simStep.simEpochMs).toISOString().slice(11, 16)}Z{/if}
+        </span>
+        <button type="button" class="fs-stop-btn" on:click={stopSimulation}>
+          ■ Stop playback
+        </button>
+      </div>
+    {/if}
+
     <!-- 3-View Workflow: Plan · Review · Brief (Section 7) -->
     <nav class="fs-tabs" aria-label="FlightScore workflow">
       <button
         type="button"
         class="fs-tab"
         class:fs-tab--active={activeTab === 'plan'}
-        on:click={() => (activeTab = 'plan')}
+        on:click={() => handleSwitchTab('plan')}
       >
         Plan
       </button>
@@ -2636,7 +2892,7 @@
         type="button"
         class="fs-tab"
         class:fs-tab--active={activeTab === 'review'}
-        on:click={() => (activeTab = 'review')}
+        on:click={() => handleSwitchTab('review')}
       >
         Review
       </button>
@@ -2644,7 +2900,7 @@
         type="button"
         class="fs-tab"
         class:fs-tab--active={activeTab === 'brief'}
-        on:click={() => (activeTab = 'brief')}
+        on:click={() => handleSwitchTab('brief')}
       >
         Brief
       </button>
@@ -2761,6 +3017,41 @@
             </option>
           {/each}
         </select>
+        {#if pendingSavedFlightImport}
+          <div class="fs-wp-drawer">
+            <div class="fs-section-head">
+              <strong class="fs-mono">
+                Import {pendingSavedFlightImport.dep} → {pendingSavedFlightImport.arr}?
+              </strong>
+              <span class="fs-wp-badge">Read-only</span>
+            </div>
+            <p class="fs-note">
+              Replaces your current Windy route without editing your saved FlightScore flight.
+              {#if pendingSavedFlightImport.wps?.length}
+                Includes {pendingSavedFlightImport.wps.length} intermediate waypoint(s).
+              {/if}
+            </p>
+            <div class="fs-row">
+              <button
+                type="button"
+                class="fs-btn fs-btn--primary"
+                on:click={() => pendingSavedFlightImport && void applySavedFlightImport(pendingSavedFlightImport)}
+              >
+                Import route
+              </button>
+              <button
+                type="button"
+                class="fs-chip"
+                on:click={() => {
+                  pendingSavedFlightImport = null;
+                  fsSelectedFlightId = '';
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        {/if}
       {/if}
 
       {#if fsRemoteMinimums}
@@ -2831,8 +3122,203 @@
     </div>
 
     <div class="fs-field">
-      <label class="fs-label" for="fs-stops">Stops (optional, comma-separated)</label>
-      <input id="fs-stops" class="fs-input fs-mono" bind:value={stopsInput} placeholder="KUES, KBUU" />
+      <div class="fs-section-head">
+        <span class="fs-label">Waypoints</span>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={showAddWaypoint}
+          on:click={() => (showAddWaypoint = !showAddWaypoint)}
+        >
+          {showAddWaypoint ? 'Close search' : '+ Add waypoint'}
+        </button>
+      </div>
+
+      {#if stopEntries.length > 0 || customWaypoints.length > 0}
+        <div class="fs-wp-list">
+          {#each stopEntries as wp, idx (wp.id)}
+            <div class="fs-wp-row">
+              <div class="fs-wp-row-main">
+                <strong class="fs-mono">{wp.code}</strong>
+                <span class="fs-wp-badge">{wp.pointType === 'fix' ? 'Fix' : wp.pointType === 'coordinate' ? 'Coord' : 'Airport'}</span>
+                {#if isFlyOverOnlyPointType(wp.pointType)}
+                  <span class="fs-note">Fly-over only</span>
+                {:else}
+                  <select
+                    aria-label={`Intent for ${wp.code}`}
+                    class="fs-rwy-select"
+                    value={wp.type}
+                    on:change={(e) => handleSelectStopIntentChange(wp.id, e.currentTarget.value)}
+                  >
+                    <option value="fly-over">Fly-over</option>
+                    <option value="landing">Landing (no refuel)</option>
+                    <option value="fuel-stop">Fuel stop</option>
+                    <option value="overnight">Overnight</option>
+                    <option value="unconfirmed">Needs confirmation</option>
+                  </select>
+                {/if}
+                <div class="fs-wp-row-btns">
+                  <button
+                    type="button"
+                    class="fs-icon-btn"
+                    title="Move up"
+                    disabled={idx === 0}
+                    on:click={() => handleMoveStop(idx, -1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="fs-icon-btn"
+                    title="Move down"
+                    disabled={idx === stopEntries.length - 1}
+                    on:click={() => handleMoveStop(idx, 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    class="fs-icon-btn"
+                    title={`Remove ${wp.code}`}
+                    on:click={() => handleRemoveStop(wp.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              {#if wp.type === 'fuel-stop' && !isFlyOverOnlyPointType(wp.pointType)}
+                <div class="fs-wp-fuel-row">
+                  <label class="fs-note" for={`fs-fuel-${wp.id}`}>Fuel added (gal):</label>
+                  <input
+                    id={`fs-fuel-${wp.id}`}
+                    class="fs-input fs-mono fs-wp-fuel-input"
+                    type="number"
+                    min="0"
+                    max="300"
+                    step="1"
+                    placeholder="Confirm gal"
+                    value={wp.confirmedFuelAddedGal ?? ''}
+                    on:change={(e) => handleConfirmedFuelInput(wp.id, e.currentTarget.value)}
+                  />
+                  {#if !(wp.confirmedFuelAddedGal != null && wp.confirmedFuelAddedGal > 0)}
+                    <span class="fs-note fs-warn">Not credited until entered</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+
+          {#each customWaypoints as cw, cIdx}
+            <div class="fs-wp-row">
+              <div class="fs-wp-row-main">
+                <strong class="fs-mono">{cw.icao}</strong>
+                <span class="fs-wp-badge">{cw.pointType === 'fix' ? 'Fix' : 'Coord'}</span>
+                <span class="fs-note">Fly-over only</span>
+                <div class="fs-wp-row-btns">
+                  <button
+                    type="button"
+                    class="fs-icon-btn"
+                    title={`Remove ${cw.icao}`}
+                    on:click={() => handleRemoveCustomWaypoint(cIdx)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <p class="fs-note">Direct route — use + Add waypoint to insert airports, named fixes, or coordinate pins.</p>
+      {/if}
+
+      {#if showAddWaypoint}
+        <div class="fs-wp-drawer">
+          <div class="fs-row fs-wrap">
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={wpSearchFilter === 'all'}
+              on:click={() => handleSetWpSearchFilter('all')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={wpSearchFilter === 'airports'}
+              on:click={() => handleSetWpSearchFilter('airports')}
+            >
+              Airports
+            </button>
+            <button
+              type="button"
+              class="fs-chip"
+              class:fs-chip--active={wpSearchFilter === 'fixes'}
+              on:click={() => handleSetWpSearchFilter('fixes')}
+            >
+              Fixes
+            </button>
+          </div>
+          <div class="fs-row">
+            <input
+              id="fs-wp-search"
+              class="fs-input fs-mono"
+              type="text"
+              placeholder={wpSearchFilter === 'fixes' ? 'Fix / VOR (e.g. JOTBA, CLT)' : 'Airport, fix, or VOR'}
+              bind:value={wpSearchQuery}
+              on:keydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSearchWaypoints();
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="fs-btn"
+              disabled={wpSearchLoading || !wpSearchQuery.trim()}
+              on:click={() => void handleSearchWaypoints()}
+            >
+              {wpSearchLoading ? '…' : 'Search'}
+            </button>
+          </div>
+          {#if wpSearchOffline}
+            <p class="fs-note fs-warn">Offline — waypoint lookup unavailable.</p>
+          {:else if wpSearchError}
+            <div class="fs-section-head">
+              <p class="fs-note fs-warn">Lookup unavailable — {wpSearchError}</p>
+              <button type="button" class="fs-chip" on:click={() => void handleSearchWaypoints()}>Retry</button>
+            </div>
+          {:else if wpSearchDone && wpSearchResults.length === 0}
+            <p class="fs-note">
+              {wpSearchFilter === 'fixes'
+                ? 'No fix found'
+                : wpSearchFilter === 'airports'
+                  ? 'No airport found'
+                  : 'No waypoint found'} for <strong class="fs-mono">{wpSearchQuery.trim().toUpperCase()}</strong>.
+            </p>
+          {:else if wpSearchResults.length > 0}
+            <div class="fs-wp-results">
+              {#each wpSearchResults as hit}
+                <button
+                  type="button"
+                  class="fs-wp-result-btn"
+                  on:click={() => handleAddSearchHit(hit)}
+                >
+                  <div class="fs-section-head">
+                    <strong class="fs-mono">{hit.ident}</strong>
+                    <span class="fs-wp-badge">{hit.pointType === 'airport' ? 'Airport' : hit.subtype || 'Fix'}</span>
+                  </div>
+                  <span class="fs-note">
+                    {hit.name}{#if hit.region} · {hit.region}{/if}{#if hit.distanceNm != null} · {hit.distanceNm} NM{/if}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <div class="fs-grid-2">
@@ -2973,24 +3459,61 @@
       </div>
     </div>
 
-    <div class="fs-row">
+    <div class="fs-row fs-wrap">
       <button type="button" class="fs-btn fs-btn--primary" disabled={loading} on:click={refreshWeather}>
         {loading ? 'Checking…' : 'Check route weather'}
       </button>
       <button
         type="button"
         class="fs-chip"
-        class:fs-chip--active={pickOnMapMode}
-        on:click={() => (pickOnMapMode = !pickOnMapMode)}
+        class:fs-chip--active={pickOnMapMode === 'airport'}
+        on:click={() => {
+          pendingPinConfirm = null;
+          pickOnMapMode = pickOnMapMode === 'airport' ? 'off' : 'airport';
+        }}
       >
-        {pickOnMapMode ? 'Picking…' : 'Pick on map'}
+        {pickOnMapMode === 'airport' ? 'Click map for airport…' : 'Pick nearby airport'}
+      </button>
+      <button
+        type="button"
+        class="fs-chip"
+        class:fs-chip--active={pickOnMapMode === 'pin'}
+        on:click={() => {
+          pendingPinConfirm = null;
+          pickOnMapMode = pickOnMapMode === 'pin' ? 'off' : 'pin';
+        }}
+      >
+        {pickOnMapMode === 'pin' ? 'Click map for pin…' : 'Add coordinate pin'}
       </button>
       {#if weatherData}
-        <button type="button" class="fs-chip" on:click={() => (activeTab = 'review')}>
+        <button type="button" class="fs-chip" on:click={() => handleSwitchTab('review')}>
           Open Review →
         </button>
       {/if}
     </div>
+
+    {#if pendingPinConfirm}
+      <div class="fs-wp-drawer">
+        <p class="fs-note fs-mono">
+          Selected coordinate: <strong>{pendingPinConfirm.label}</strong> ({pendingPinConfirm.lat.toFixed(4)}, {pendingPinConfirm.lon.toFixed(4)}) · Fly-over only
+        </p>
+        <div class="fs-row">
+          <button type="button" class="fs-btn fs-btn--primary" on:click={handleConfirmCoordinatePin}>
+            Add coordinate pin
+          </button>
+          <button
+            type="button"
+            class="fs-chip"
+            on:click={() => {
+              pendingPinConfirm = null;
+              pickOnMapMode = 'off';
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
 
     {#if recentRoutes.length}
       <div class="fs-row fs-wrap">
@@ -3122,37 +3645,68 @@
                 </span>
               </div>
               {#if leg.index < navLog.legs.length - 1}
-                {#if leg.needsStopTypeConfirmation}
-                  <p class="fs-note fs-warn">
-                    Confirm stop type for <strong>{leg.to}</strong> before resetting fuel burn (older saved route):
-                  </p>
+                {#if isFlyOverOnlyPointType(leg.toPointType)}
+                  <p class="fs-note">◇ Fly-over only ({leg.toPointType === 'fix' ? 'Named fix' : 'Coordinate waypoint'})</p>
+                {:else}
+                  {#if leg.needsStopTypeConfirmation}
+                    <p class="fs-note fs-warn">
+                      Confirm stop intent for <strong>{leg.to}</strong> (older saved route — no fuel credited):
+                    </p>
+                  {/if}
+                  <div class="fs-navlog-actions">
+                    <button
+                      type="button"
+                      class="fs-chip"
+                      class:fs-chip--active={leg.stopTypeAfter === 'fly-over'}
+                      on:click={() => handleSetStopType(leg.toStopId, 'fly-over')}
+                    >
+                      ◇ Fly-Over
+                    </button>
+                    <button
+                      type="button"
+                      class="fs-chip"
+                      class:fs-chip--active={leg.stopTypeAfter === 'landing'}
+                      on:click={() => handleSetStopType(leg.toStopId, 'landing')}
+                    >
+                      Landing
+                    </button>
+                    <button
+                      type="button"
+                      class="fs-chip"
+                      class:fs-chip--active={leg.stopTypeAfter === 'fuel-stop'}
+                      on:click={() => handleSetStopType(leg.toStopId, 'fuel-stop')}
+                    >
+                      ⛽ Fuel Stop
+                    </button>
+                    <button
+                      type="button"
+                      class="fs-chip"
+                      class:fs-chip--active={leg.stopTypeAfter === 'overnight'}
+                      on:click={() => handleSetStopType(leg.toStopId, 'overnight')}
+                    >
+                      🌙 Overnight
+                    </button>
+                  </div>
+                  {#if leg.stopTypeAfter === 'fuel-stop' && leg.toStopId}
+                    <div class="fs-wp-fuel-row">
+                      <label class="fs-note" for={`fs-nav-fuel-${leg.toStopId}`}>Confirmed fuel (gal):</label>
+                      <input
+                        id={`fs-nav-fuel-${leg.toStopId}`}
+                        class="fs-input fs-mono fs-wp-fuel-input"
+                        type="number"
+                        min="0"
+                        max="300"
+                        step="1"
+                        placeholder="Enter gal"
+                        value={leg.confirmedFuelAddedAfterGal ?? ''}
+                        on:change={(e) => leg.toStopId && handleConfirmedFuelInput(leg.toStopId, e.currentTarget.value)}
+                      />
+                      {#if leg.needsFuelLoadConfirmation}
+                        <span class="fs-note fs-warn">Fuel load not credited until confirmed</span>
+                      {/if}
+                    </div>
+                  {/if}
                 {/if}
-                <div class="fs-navlog-actions">
-                  <button
-                    type="button"
-                    class="fs-chip"
-                    class:fs-chip--active={leg.stopTypeAfter === 'fly-over'}
-                    on:click={() => handleSetStopType(leg.toStopId, 'fly-over')}
-                  >
-                    ◇ Fly-Over
-                  </button>
-                  <button
-                    type="button"
-                    class="fs-chip"
-                    class:fs-chip--active={leg.stopTypeAfter === 'fuel-stop'}
-                    on:click={() => handleSetStopType(leg.toStopId, 'fuel-stop')}
-                  >
-                    ⛽ Fuel Stop
-                  </button>
-                  <button
-                    type="button"
-                    class="fs-chip"
-                    class:fs-chip--active={leg.stopTypeAfter === 'overnight'}
-                    on:click={() => handleSetStopType(leg.toStopId, 'overnight')}
-                  >
-                    🌙 Overnight
-                  </button>
-                </div>
               {/if}
             </div>
           {/each}
@@ -3316,12 +3870,21 @@
           <button type="button" class="fs-chip" title="Step back 15 min" on:click={() => handleStepSim(-15)}>
             -15m
           </button>
-          <button type="button" class="fs-chip" class:fs-chip--active={simPlaying} on:click={handleToggleSimPlay}>
-            {simPlaying ? '⏸ Pause' : '▶ Play Flight'}
+          <button
+            type="button"
+            class={simPlaying ? 'fs-stop-btn' : 'fs-chip'}
+            on:click={handleToggleSimPlay}
+          >
+            {simPlaying ? '■ Stop playback' : '▶ Play Flight'}
           </button>
           <button type="button" class="fs-chip" title="Step forward 15 min" on:click={() => handleStepSim(15)}>
             +15m
           </button>
+          {#if simStep || simProgressPct > 0}
+            <button type="button" class="fs-chip" title="Reset playback to planned ETD" on:click={handleResetSimToPlan}>
+              Reset to plan
+            </button>
+          {/if}
         </div>
       </div>
       <input
@@ -3332,8 +3895,8 @@
         step="5"
         value={simProgressPct}
         on:input={(e) => {
-          stopSimulation();
-          updateSimAtProgress(Number(e.currentTarget.value));
+          simPlaying = false;
+          playback.scrubTo(Number(e.currentTarget.value), (pct) => updateSimAtProgress(pct));
         }}
       />
       {#if simStep}
@@ -5056,5 +5619,121 @@
     padding: 2px 6px;
     font-size: 11px;
     font-weight: 700;
+  }
+  .fs-playback-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(235, 92, 82, 0.14);
+    border: 1px solid rgba(235, 92, 82, 0.55);
+  }
+  .fs-stop-btn {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(235, 92, 82, 0.85);
+    background: rgba(235, 92, 82, 0.22);
+    color: var(--fs-ink);
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .fs-stop-btn:hover {
+    background: rgba(235, 92, 82, 0.35);
+  }
+  .fs-wp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .fs-wp-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
+  }
+  .fs-wp-row-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .fs-wp-row-btns {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: auto;
+  }
+  .fs-icon-btn {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 6px;
+    border: 1px solid var(--fs-border);
+    background: transparent;
+    color: var(--fs-ink);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .fs-icon-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .fs-wp-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--fs-border-strong);
+    color: var(--fs-muted);
+  }
+  .fs-wp-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 8px;
+    border-radius: 8px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border-strong);
+  }
+  .fs-wp-results {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .fs-wp-result-btn {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--fs-border);
+    background: var(--fs-card);
+    color: var(--fs-ink);
+    text-align: left;
+    cursor: pointer;
+  }
+  .fs-wp-result-btn:hover {
+    border-color: var(--fs-blue);
+  }
+  .fs-wp-fuel-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .fs-wp-fuel-input {
+    width: 84px;
+    padding: 2px 6px;
+    font-size: 11px;
   }
 </style>

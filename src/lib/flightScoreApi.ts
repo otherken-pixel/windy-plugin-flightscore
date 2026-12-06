@@ -125,6 +125,72 @@ export type SharedRouteResult =
   | { ok: true; route: SharedRouteResponse }
   | { ok: false; requiresPin?: boolean; locked?: boolean; error: string };
 
+export type NavSearchFilter = 'all' | 'airports' | 'fixes';
+
+export interface NavSearchHit {
+  id: string;
+  ident: string;
+  pointType: 'airport' | 'fix';
+  subtype: string;
+  name: string;
+  region: string | null;
+  lat: number;
+  lon: number;
+  distanceNm: number | null;
+  source: string;
+}
+
+export type NavSearchResult =
+  | { status: 'ok'; results: NavSearchHit[]; source: string; fetchedAt: string }
+  | { status: 'offline'; results: []; error: string }
+  | { status: 'error'; results: []; error: string };
+
+/**
+ * Search airports and/or named navigation fixes/navaids via FlightScore's read-only nav-search
+ * endpoint (FX-01). Never sends a fixes-only query to an airport-only lookup.
+ */
+export async function searchNavPoints(
+  query: string,
+  filter: NavSearchFilter = 'all',
+  nearCoords?: { lat: number; lon: number } | null,
+  apiUrl = DEFAULT_WINDY_API_URL,
+): Promise<NavSearchResult> {
+  const q = query.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (q.length < 2) {
+    return { status: 'ok', results: [], source: 'AWC / FAA NASR', fetchedAt: new Date().toISOString() };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { status: 'offline', results: [], error: 'Offline' };
+  }
+  const sp = new URLSearchParams({ action: 'nav-search', q, filter });
+  if (nearCoords && Number.isFinite(nearCoords.lat) && Number.isFinite(nearCoords.lon)) {
+    sp.set('nearLat', nearCoords.lat.toFixed(4));
+    sp.set('nearLon', nearCoords.lon.toFixed(4));
+  }
+  try {
+    const res = await fetch(`${apiUrl}?${sp.toString()}`, { method: 'GET', credentials: 'omit' });
+    if (!res.ok) {
+      return { status: 'error', results: [], error: `Lookup unavailable (HTTP ${res.status})` };
+    }
+    const data = (await res.json()) as {
+      results?: NavSearchHit[];
+      source?: string;
+      fetchedAt?: string;
+    };
+    return {
+      status: 'ok',
+      results: Array.isArray(data.results) ? data.results : [],
+      source: data.source ?? 'AWC / FAA NASR',
+      fetchedAt: data.fetchedAt ?? new Date().toISOString(),
+    };
+  } catch {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { status: 'offline', results: [], error: 'Offline' };
+    }
+    return { status: 'error', results: [], error: 'Lookup unavailable' };
+  }
+}
+
 export async function searchAirports(
   query: string,
   apiUrl = DEFAULT_WINDY_API_URL,
@@ -269,9 +335,10 @@ export interface FlightScoreHandoffPreview {
 
 const STOP_TYPE_LABEL: Record<string, string> = {
   'fly-over': 'Fly-Over',
+  landing: 'Landing (no refuel)',
   'fuel-stop': 'Fuel Stop',
   overnight: 'Overnight',
-  unconfirmed: 'Unconfirmed',
+  unconfirmed: 'Needs confirmation',
 };
 
 /**

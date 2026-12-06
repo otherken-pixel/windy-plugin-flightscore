@@ -1,6 +1,6 @@
 {
   "name": "windy-plugin-flightscore",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "FlightScore Preflight for Windy.com — GA route weather, runway crosswinds, personal minimums, and FlightScore briefing handoff",
   "private": false,
   "type": "module",
@@ -9,9 +9,7 @@
     "build": "rollup -c",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
-  "dependencies": {
-    
-  },
+  "dependencies": {},
   "devDependencies": {
     "@windycom/plugin-devtools": "^1.0.0",
     "svelte": "^4.2.0",

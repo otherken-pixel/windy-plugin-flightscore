@@ -9,7 +9,10 @@
 import { computeTrueCourseDeg } from './altitudeOptimizer';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
 import {
-  isExplicitFuelResetStop,
+  canCreditFuelAtStop,
+  isFlyOverOnlyPointType,
+  isLandingDwellStop,
+  type PointType,
   type RouteStopEntry,
   type StopType,
 } from './routeStops';
@@ -52,6 +55,9 @@ export interface MultiLegRow {
   fuelAdequacyStatus: FuelAdequacyStatus;
   arrivalDaylight: DaylightStatus;
   stopTypeAfter: StopType | null;
+  toPointType?: PointType;
+  confirmedFuelAddedAfterGal?: number | null;
+  needsFuelLoadConfirmation?: boolean;
   needsStopTypeConfirmation: boolean;
   isOvernightAfter: boolean;
   isFlyOverAfter: boolean;
@@ -332,22 +338,25 @@ export function buildMultiLegNavLog(params: {
 
     let toStopId: string | null = null;
     let stopTypeAfter: StopType | null = null;
+    let toPointType: PointType = b.isCoordinateWaypoint ? 'coordinate' : 'airport';
+    let confirmedFuelAddedAfterGal: number | null = null;
+    let matchedEntry: RouteStopEntry | undefined;
     if (isIntermediateStop) {
       const codeUp = b.icao.toUpperCase();
       if (b.isCoordinateWaypoint) {
-        // Imported coordinate waypoints ALWAYS default to Fly-Over unless explicitly overridden by a stopEntry
-        const matched = params.stopEntries ? stopQueueByCode.get(codeUp)?.shift() : undefined;
-        if (matched) {
-          toStopId = matched.id;
-          stopTypeAfter = matched.type;
-        } else {
-          stopTypeAfter = 'fly-over';
-        }
+        matchedEntry = params.stopEntries ? stopQueueByCode.get(codeUp)?.shift() : undefined;
+        toPointType = matchedEntry?.pointType ?? 'coordinate';
+        toStopId = matchedEntry?.id ?? null;
+        stopTypeAfter = 'fly-over';
       } else if (params.stopEntries) {
-        const matched = stopQueueByCode.get(codeUp)?.shift();
-        if (matched) {
-          toStopId = matched.id;
-          stopTypeAfter = matched.type;
+        matchedEntry = stopQueueByCode.get(codeUp)?.shift();
+        if (matchedEntry) {
+          toStopId = matchedEntry.id;
+          toPointType = matchedEntry.pointType ?? 'airport';
+          stopTypeAfter = isFlyOverOnlyPointType(toPointType) ? 'fly-over' : matchedEntry.type;
+          confirmedFuelAddedAfterGal = canCreditFuelAtStop(matchedEntry)
+            ? (matchedEntry.confirmedFuelAddedGal ?? null)
+            : null;
         } else {
           stopTypeAfter = 'unconfirmed';
         }
@@ -356,14 +365,19 @@ export function buildMultiLegNavLog(params: {
       } else if (overnightSet.has(codeUp)) {
         stopTypeAfter = 'overnight';
       } else {
-        stopTypeAfter = 'fuel-stop';
+        // WP-02: never assume an untyped intermediate airport is a fuel stop
+        stopTypeAfter = 'fly-over';
       }
     }
 
     const isFlyOverAfter = stopTypeAfter === 'fly-over';
     const isOvernightAfter = stopTypeAfter === 'overnight';
     const needsStopTypeConfirmation = stopTypeAfter === 'unconfirmed';
-    const resetsFuelAfter = stopTypeAfter != null && isExplicitFuelResetStop(stopTypeAfter);
+    const needsFuelLoadConfirmation =
+      stopTypeAfter === 'fuel-stop' && confirmedFuelAddedAfterGal == null;
+    const creditsFuelAfter =
+      matchedEntry != null && canCreditFuelAtStop(matchedEntry) && confirmedFuelAddedAfterGal != null;
+    const addsLandingDwellAfter = stopTypeAfter != null && isLandingDwellStop(stopTypeAfter);
 
     if (needsStopTypeConfirmation) unconfirmedStopCount += 1;
     if (arrivalDaylight === 'NIGHT' && !isFlyOverAfter) nightArrivalCount += 1;
@@ -418,20 +432,26 @@ export function buildMultiLegNavLog(params: {
       fuelAdequacyStatus,
       arrivalDaylight,
       stopTypeAfter,
+      toPointType,
+      confirmedFuelAddedAfterGal,
+      needsFuelLoadConfirmation,
       needsStopTypeConfirmation,
       isOvernightAfter,
       isFlyOverAfter,
     });
 
     if (isIntermediateStop) {
-      if (resetsFuelAfter) {
-        tankBurnGal = 0; // explicitly confirmed fuel stop / overnight refuels the tank
-        tankSegmentHasNoWind = false;
+      if (creditsFuelAfter && confirmedFuelAddedAfterGal != null) {
+        // Credit ONLY the pilot-confirmed fuel load (never silently assume full tanks).
+        tankBurnGal = Math.max(0, Math.round((tankBurnGal - confirmedFuelAddedAfterGal) * 10) / 10);
+        if (tankBurnGal === 0) tankSegmentHasNoWind = false;
+      }
+      if (addsLandingDwellAfter) {
         cursorMs = isOvernightAfter
           ? nextMorningDepartureMs(arrEpochMs, etdEpochMs)
           : arrEpochMs + turnMin * 60_000;
       } else {
-        // Fly-Over OR Unconfirmed: 0-min turnaround and NEVER silently reset cumulative fuel burn
+        // Fly-Over OR Unconfirmed: 0-min turnaround and NEVER credit fuel
         cursorMs = arrEpochMs;
       }
     } else {

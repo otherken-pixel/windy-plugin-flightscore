@@ -128,6 +128,11 @@ export interface SavedFlightWaypoint {
   label?: string;
   lat?: number;
   lon?: number;
+  pointType?: 'airport' | 'fix' | 'coordinate';
+  stopIntent?: 'fly-over' | 'landing' | 'fuel-stop' | 'overnight';
+  confirmedFuelAddedGal?: number | null;
+  sourceId?: string;
+  provenance?: string;
 }
 
 export interface SavedFlightItem {
@@ -524,32 +529,114 @@ export function applyRemoteMinimumsToLocal(
 }
 
 /**
- * Separate saved-flight waypoints into ICAO codes (for airport weather + visible Stops input)
- * and true non-ICAO custom lat/lon pins.
- * Prioritizes valid 3–5 char ICAO codes even when FlightScore also attached lat/lon coordinates.
+ * Separate saved-flight waypoints into ICAO airport stops and non-airport waypoints
+ * (named fixes & coordinate pins), respecting explicit `pointType` first (FX-02):
+ * - A typed `'fix'` or `'coordinate'` is NEVER reclassified as an airport even if its
+ *   identifier is 3–5 characters.
+ * - Airport stops with coordinates remain in `icaoStops` so they get official airport weather.
  */
 export function splitSavedFlightWaypoints(wps: SavedFlightWaypoint[]): {
   icaoStops: string[];
-  customCoords: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }>;
+  customCoords: Array<{
+    icao: string;
+    lat: number;
+    lon: number;
+    afterIcaoIndex: number;
+    pointType: 'fix' | 'coordinate';
+    sourceId?: string;
+    provenance?: string;
+  }>;
+  importedIntents: Record<
+    string,
+    {
+      pointType: 'airport' | 'fix' | 'coordinate';
+      stopIntent: 'fly-over' | 'landing' | 'fuel-stop' | 'overnight';
+      confirmedFuelAddedGal?: number | null;
+      sourceId?: string;
+      provenance?: string;
+    }
+  >;
 } {
   const icaoStops: string[] = [];
-  const customCoords: Array<{ icao: string; lat: number; lon: number; afterIcaoIndex: number }> = [];
+  const customCoords: Array<{
+    icao: string;
+    lat: number;
+    lon: number;
+    afterIcaoIndex: number;
+    pointType: 'fix' | 'coordinate';
+    sourceId?: string;
+    provenance?: string;
+  }> = [];
+  const importedIntents: Record<
+    string,
+    {
+      pointType: 'airport' | 'fix' | 'coordinate';
+      stopIntent: 'fly-over' | 'landing' | 'fuel-stop' | 'overnight';
+      confirmedFuelAddedGal?: number | null;
+      sourceId?: string;
+      provenance?: string;
+    }
+  > = {};
+
   for (const w of wps) {
-    if (typeof w.icao === 'string' && /^[A-Z0-9]{3,5}$/i.test(w.icao.trim())) {
-      icaoStops.push(w.icao.trim().toUpperCase());
-    } else if (
+    const hasValidCoords =
       typeof w.lat === 'number' &&
       typeof w.lon === 'number' &&
       Number.isFinite(w.lat) &&
-      Number.isFinite(w.lon)
-    ) {
+      Number.isFinite(w.lon);
+    const hasValidIcao = typeof w.icao === 'string' && /^[A-Z0-9]{3,5}$/i.test(w.icao.trim());
+
+    // Respect explicit fix / coordinate pointType FIRST — never reclassify a fix as an airport
+    if ((w.pointType === 'fix' || w.pointType === 'coordinate') && hasValidCoords) {
+      const code = (w.icao || w.label || 'WPT').trim().toUpperCase().slice(0, 8);
       customCoords.push({
-        icao: (w.label || w.icao || 'WPT').trim().toUpperCase().slice(0, 8),
-        lat: w.lat,
-        lon: w.lon,
+        icao: code,
+        lat: w.lat!,
+        lon: w.lon!,
         afterIcaoIndex: icaoStops.length,
+        pointType: w.pointType,
+        ...(w.sourceId ? { sourceId: w.sourceId } : {}),
+        ...(w.provenance ? { provenance: w.provenance } : {}),
       });
+      importedIntents[code] = {
+        pointType: w.pointType,
+        stopIntent: 'fly-over',
+        confirmedFuelAddedGal: null,
+        ...(w.sourceId ? { sourceId: w.sourceId } : {}),
+        ...(w.provenance ? { provenance: w.provenance } : {}),
+      };
+    } else if (hasValidIcao) {
+      const code = w.icao!.trim().toUpperCase();
+      icaoStops.push(code);
+      importedIntents[code] = {
+        pointType: 'airport',
+        stopIntent: w.stopIntent ?? 'fly-over',
+        confirmedFuelAddedGal:
+          w.stopIntent === 'fuel-stop' && w.confirmedFuelAddedGal != null
+            ? w.confirmedFuelAddedGal
+            : null,
+        ...(w.sourceId ? { sourceId: w.sourceId } : {}),
+        ...(w.provenance ? { provenance: w.provenance } : {}),
+      };
+    } else if (hasValidCoords) {
+      const code = (w.label || w.icao || 'WPT').trim().toUpperCase().slice(0, 8);
+      customCoords.push({
+        icao: code,
+        lat: w.lat!,
+        lon: w.lon!,
+        afterIcaoIndex: icaoStops.length,
+        pointType: 'coordinate',
+        ...(w.sourceId ? { sourceId: w.sourceId } : {}),
+        ...(w.provenance ? { provenance: w.provenance } : {}),
+      });
+      importedIntents[code] = {
+        pointType: 'coordinate',
+        stopIntent: 'fly-over',
+        confirmedFuelAddedGal: null,
+        ...(w.sourceId ? { sourceId: w.sourceId } : {}),
+        ...(w.provenance ? { provenance: w.provenance } : {}),
+      };
     }
   }
-  return { icaoStops: icaoStops.slice(0, 6), customCoords };
+  return { icaoStops: icaoStops.slice(0, 8), customCoords, importedIntents };
 }

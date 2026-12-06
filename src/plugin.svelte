@@ -3403,13 +3403,10 @@
           <div class="fs-model-advisory" role="note" aria-label="Windy model advisory">
             <span class="fs-model-advisory-tag">Model advisory · not used for risk band</span>
             <ul class="fs-model-advisory-list">
-              {#each assessment.modelAdvisories.slice(0, 4) as advisory}
+              {#each assessment.modelAdvisories as advisory}
                 <li class="fs-note fs-warn">{advisory}</li>
               {/each}
             </ul>
-            {#if assessment.modelAdvisories.length > 4}
-              <p class="fs-note">+{assessment.modelAdvisories.length - 4} more in station evidence</p>
-            {/if}
           </div>
         {/if}
         {#if assessment.coverageIssues.length}

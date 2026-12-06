@@ -107,6 +107,27 @@
     toProbeFixSample,
     type LivePlatformProbeState,
   } from './lib/livePlatformProbe';
+  import {
+    applyLiveFix,
+    applyLocationError,
+    createInitialLiveFlightState,
+    endLiveSession,
+    enterLookAheadMode,
+    evaluateLayerWeatherAvailability,
+    formatLiveTopStatus,
+    handleAppForegroundReturn,
+    handleAppSuspension,
+    pauseFollowOnManualPan,
+    refreshFixFreshness,
+    resumeFollowOnRecenter,
+    returnBackToLive,
+    startLiveSession,
+    type LiveFlightState,
+  } from './lib/liveFlightState';
+  import {
+    computeAnchoredLookAhead,
+    evaluateRouteProgress,
+  } from './lib/routeProgress';
   import { PlaybackController } from './lib/playbackController';
   import {
     compareModelSnapshots,
@@ -302,7 +323,16 @@
   let wpSearchDone = false;
   let pendingSavedFlightImport: SavedFlightItem | null = null;
 
-  // Stage 0 (Gate 1) Live Flight Platform Probe — strictly behind opt-in flag, memory-only GPS
+  // Stage 0 (Gate 1) Live Flight Platform Probe + Live Flight Beta (LF-01..LF-10)
+  const LIVE_BETA_FLAG_KEY = 'fs_windy_live_beta_v1';
+  let liveBetaEnabled = (() => {
+    if (isLiveBetaFlagEnabled()) return true;
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(LIVE_BETA_FLAG_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })();
   let showLiveBetaProbe = isLiveBetaFlagEnabled();
   let probeState: LivePlatformProbeState = createInitialProbeState();
   let probeWatchId: number | null = null;
@@ -310,6 +340,19 @@
   let probeNowMs = Date.now();
   let probeCancelRunning = false;
   let probeCopyFeedback: string | null = null;
+
+  // Live Flight + Look Ahead runtime (memory-only GPS, single watch subscription, single playback owner)
+  let liveState: LiveFlightState = createInitialLiveFlightState(
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+  );
+  let liveWatchId: number | null = null;
+  let liveNowTicker: ReturnType<typeof setInterval> | null = null;
+  let liveNowMs = Date.now();
+  let liveDetailSheetOpen = typeof window !== 'undefined' ? window.innerWidth >= 640 : false;
+  const livePlayback = new PlaybackController();
+  let liveActualMarker: WindyLeafletLayer | null = null;
+  let livePreviewMarker: WindyLeafletLayer | null = null;
+  let liveAheadLine: WindyLeafletLayer | null = null;
   let showHazardsOnMap = true;
   let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
@@ -654,19 +697,351 @@
     probeState = recordProbeViewport(probeState, window.innerWidth, window.innerHeight);
   }
 
+  function handleToggleLiveBetaFlag(): void {
+    liveBetaEnabled = !liveBetaEnabled;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LIVE_BETA_FLAG_KEY, liveBetaEnabled ? '1' : '0');
+      }
+    } catch {
+      /* ignore */
+    }
+    if (!liveBetaEnabled && liveState.displayMode !== 'off') {
+      handleEndLiveFlight();
+    }
+  }
+
+  function clearLiveFlightLayers(): void {
+    for (const layer of [liveActualMarker, livePreviewMarker, liveAheadLine]) {
+      if (!layer) continue;
+      try {
+        map.removeLayer(layer);
+      } catch {
+        try {
+          layer.remove();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    liveActualMarker = null;
+    livePreviewMarker = null;
+    liveAheadLine = null;
+  }
+
+  function stopLiveCameraMotion(): void {
+    const mapAny = map as unknown as { stop?: () => void };
+    if (typeof mapAny.stop === 'function') {
+      try {
+        mapAny.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function stopLiveWatchSubscription(): void {
+    if (liveWatchId != null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(liveWatchId);
+      } catch {
+        /* ignore */
+      }
+      liveWatchId = null;
+    }
+    if (liveNowTicker != null) {
+      clearInterval(liveNowTicker);
+      liveNowTicker = null;
+    }
+  }
+
+  function stopLiveLookAheadPlayback(): void {
+    livePlayback.stop();
+    stopLiveCameraMotion();
+    if (liveState.previewPlaying) {
+      liveState = { ...liveState, previewPlaying: false, modeToken: liveState.modeToken + 1 };
+    }
+  }
+
+  function renderLiveFlightOverlay(): void {
+    clearLiveFlightLayers();
+    if (liveState.displayMode === 'off' || !window.L) return;
+    const L = window.L;
+
+    // 1. Actual aircraft marker at RAW GPS coordinates — NEVER snapped to route (LF-04)
+    const actualFix = liveState.lastAcceptedFix;
+    if (actualFix && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+      const hdg = actualFix.headingDeg != null ? actualFix.headingDeg : 0;
+      const icon = L.divIcon({
+        className: 'fs-live-ac-wrap',
+        html: `<div style="display:flex;flex-direction:column;align-items:center;gap:2px;"><div style="width:26px;height:26px;border-radius:999px;background:#38bdf8;border:2px solid #0f172a;display:flex;align-items:center;justify-content:center;box-shadow:0 0 12px rgba(56,189,248,0.9);"><span style="transform:rotate(${hdg - 90}deg);font-size:15px;line-height:1;color:#0f172a;font-weight:900;">✈</span></div><span style="background:#0f172a;color:#38bdf8;font-size:9px;font-weight:800;padding:1px 4px;border-radius:4px;border:1px solid #38bdf8;">ACTUAL</span></div>`,
+        iconSize: [44, 42],
+        iconAnchor: [22, 13],
+      });
+      liveActualMarker = L.marker([actualFix.lat, actualFix.lon], { icon, zIndexOffset: 2400 });
+      liveActualMarker.addTo(map);
+    }
+
+    // 2. Dashed route-ahead polyline & distinct labeled PREVIEW marker during Look Ahead (LF-02)
+    if (liveState.displayMode === 'preview' && liveLookAheadPoint) {
+      const coords = currentRouteCoords();
+      if (coords.length >= 2 && typeof L.polyline === 'function') {
+        const aheadPts: [number, number][] = [];
+        const startIdx = Math.min(coords.length - 1, liveLookAheadPoint.legIndex + 1);
+        aheadPts.push([liveLookAheadPoint.lat, liveLookAheadPoint.lon]);
+        for (let i = startIdx; i < coords.length; i++) {
+          aheadPts.push([coords[i].lat, coords[i].lon]);
+        }
+        if (aheadPts.length >= 2) {
+          liveAheadLine = L.polyline(aheadPts, {
+            color: '#facc15',
+            weight: 3,
+            dashArray: '8, 6',
+            opacity: 0.9,
+          });
+          liveAheadLine.addTo(map);
+        }
+      }
+      if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+        const hhmm = liveLookAheadPoint.estimatedIso.slice(11, 16);
+        const previewIcon = L.divIcon({
+          className: 'fs-live-prev-wrap',
+          html: `<div style="display:flex;flex-direction:column;align-items:center;gap:2px;"><div style="width:24px;height:24px;border-radius:999px;background:#facc15;border:2px dashed #0f172a;display:flex;align-items:center;justify-content:center;box-shadow:0 0 10px rgba(250,204,21,0.85);"><span style="font-size:12px;color:#0f172a;font-weight:900;">◎</span></div><span style="background:#0f172a;color:#facc15;font-size:9px;font-weight:800;padding:1px 4px;border-radius:4px;border:1px solid #facc15;white-space:nowrap;">PREVIEW ${hhmm}Z</span></div>`,
+          iconSize: [72, 42],
+          iconAnchor: [36, 12],
+        });
+        livePreviewMarker = L.marker([liveLookAheadPoint.lat, liveLookAheadPoint.lon], {
+          icon: previewIcon,
+          zIndexOffset: 2300,
+        });
+        livePreviewMarker.addTo(map);
+      }
+    }
+  }
+
+  function handleStartLiveFlight(): void {
+    stopSimulation();
+    stopLiveLookAheadPlayback();
+    stopLiveWatchSubscription();
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      liveState = {
+        ...startLiveSession(liveState),
+        permission: 'unsupported',
+        watching: false,
+        lastLocationError: 'Geolocation is not supported in this host. Manual route preview remains available.',
+      };
+      return;
+    }
+    liveState = startLiveSession(liveState);
+    liveNowMs = Date.now();
+    liveNowTicker = setInterval(() => {
+      liveNowMs = Date.now();
+      liveState = refreshFixFreshness(liveState, liveNowMs);
+    }, 1000);
+
+    liveWatchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const now = Date.now();
+        liveNowMs = now;
+        const sample = toProbeFixSample(pos, now);
+        liveState = applyLiveFix(liveState, sample, now);
+        if (
+          liveState.displayMode === 'live' &&
+          liveState.cameraFollow === 'following' &&
+          liveState.locationQuality === 'live' &&
+          liveState.lastAcceptedFix
+        ) {
+          try {
+            const mapAny = map as unknown as { getZoom?: () => number };
+            const z = typeof mapAny.getZoom === 'function' ? Math.max(8, mapAny.getZoom()) : 9;
+            map.setView([liveState.lastAcceptedFix.lat, liveState.lastAcceptedFix.lon], z);
+          } catch {
+            /* ignore */
+          }
+        }
+        renderLiveFlightOverlay();
+      },
+      (err) => {
+        liveState = applyLocationError(liveState, err.code, err.message || 'Location error');
+        if (err.code === 1) stopLiveWatchSubscription();
+        renderLiveFlightOverlay();
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 },
+    );
+    renderLiveFlightOverlay();
+  }
+
+  function handleEndLiveFlight(): void {
+    stopLiveLookAheadPlayback();
+    stopLiveWatchSubscription();
+    liveState = endLiveSession(liveState);
+    clearLiveFlightLayers();
+  }
+
+  function handleEnterLookAhead(): void {
+    stopSimulation();
+    stopLiveLookAheadPlayback();
+    const anchorP = liveRouteProgress.status === 'on-route' ? liveRouteProgress.routeProgress01 : 0;
+    liveState = enterLookAheadMode(liveState, anchorP);
+    renderLiveFlightOverlay();
+  }
+
+  function applyLookAheadPreviewProgress(nextProgress01: number, expectedToken?: number): void {
+    if (expectedToken != null && liveState.modeToken !== expectedToken) return;
+    const clamped = Math.min(1, Math.max(liveState.previewAnchorProgress01, nextProgress01));
+    liveState = { ...liveState, previewProgress01: clamped };
+    const coords = currentRouteCoords();
+    const anchorMs = liveState.previewAnchorFix?.fixTimestampMs ?? liveNowMs;
+    const pt = computeAnchoredLookAhead({
+      coords,
+      navLog,
+      stopEntries,
+      anchorEpochMs: anchorMs,
+      anchorProgress01: liveState.previewAnchorProgress01,
+      previewProgress01: clamped,
+      plannedTasKt: tasKt,
+      sustainedGroundspeedKt: liveState.previewAnchorFix?.speedKt ?? null,
+      includeBeyondLanding: liveState.previewIncludeBeyondLanding,
+    });
+    if (pt) {
+      const layerAvail = evaluateLayerWeatherAvailability({
+        layerId: windyOverlay,
+        targetEpochMs: pt.estimatedEpochMs,
+        nowMs: liveNowMs,
+        isOnline: liveState.isOnline,
+        modelLabel: windyProduct.toUpperCase(),
+        cachedAtIso: weatherData?.fetchedAt ?? null,
+      });
+      // LF-06: Never animate observed radar into the future as if it were a forecast
+      if (layerAvail.allowFutureScrub) {
+        try {
+          store.set('timestamp', pt.estimatedEpochMs);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (pt.pausedAtLanding && liveState.previewPlaying) {
+        stopLiveLookAheadPlayback();
+      }
+    }
+    renderLiveFlightOverlay();
+  }
+
+  function handleToggleLookAheadPlay(): void {
+    if (liveState.previewPlaying || livePlayback.isPlaying) {
+      stopLiveLookAheadPlayback();
+      return;
+    }
+    if (liveState.displayMode !== 'preview') return;
+    const maxPct = Math.round((liveLookAheadPoint?.clampedMaxProgress01 ?? 1) * 100);
+    const startPct = Math.round(liveState.previewProgress01 * 100);
+    const runToken = liveState.modeToken;
+    liveState = { ...liveState, previewPlaying: true };
+    livePlayback.start({
+      startPct: startPct >= maxPct ? Math.round(liveState.previewAnchorProgress01 * 100) : startPct,
+      stepPct: 5,
+      intervalMs: 750,
+      onFrame: (pct, sid) => {
+        if (!livePlayback.isCurrentSession(sid) || liveState.modeToken !== runToken) return;
+        const p01 = Math.min(maxPct / 100, pct / 100);
+        applyLookAheadPreviewProgress(p01, runToken);
+        if (pct >= maxPct) {
+          stopLiveLookAheadPlayback();
+        }
+      },
+      onStop: () => {
+        liveState = { ...liveState, previewPlaying: false };
+      },
+    });
+  }
+
+  function handleScrubLookAhead(rawPct: number): void {
+    stopLiveLookAheadPlayback();
+    const p01 = Math.min(1, Math.max(0, rawPct / 100));
+    applyLookAheadPreviewProgress(p01);
+  }
+
+  function handleBackToLive(): void {
+    stopLiveLookAheadPlayback();
+    const now = Date.now();
+    liveNowMs = now;
+    liveState = returnBackToLive(liveState, now);
+    // LF-03: Return weather to Now and recenter on newest acceptable fix
+    try {
+      store.set('timestamp', now);
+    } catch {
+      /* ignore */
+    }
+    if (liveState.locationQuality === 'live' && liveState.lastAcceptedFix) {
+      try {
+        const mapAny = map as unknown as { getZoom?: () => number };
+        const z = typeof mapAny.getZoom === 'function' ? Math.max(8, mapAny.getZoom()) : 9;
+        map.setView([liveState.lastAcceptedFix.lat, liveState.lastAcceptedFix.lon], z);
+      } catch {
+        /* ignore */
+      }
+    }
+    renderLiveFlightOverlay();
+  }
+
+  function handleRecenterLive(): void {
+    liveState = resumeFollowOnRecenter(liveState);
+    const target = liveState.lastAcceptedFix;
+    if (target) {
+      try {
+        const mapAny = map as unknown as { getZoom?: () => number };
+        const z = typeof mapAny.getZoom === 'function' ? Math.max(8, mapAny.getZoom()) : 9;
+        map.setView([target.lat, target.lon], z);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function handleConfirmActiveLeg(legIdx: number): void {
+    liveState = { ...liveState, confirmedLegIndex: legIdx };
+    renderLiveFlightOverlay();
+  }
+
+  function handleToggleIncludeBeyondLanding(): void {
+    liveState = {
+      ...liveState,
+      previewIncludeBeyondLanding: !liveState.previewIncludeBeyondLanding,
+    };
+    renderLiveFlightOverlay();
+  }
+
+  function onLiveMapDragStart(): void {
+    if (liveState.displayMode === 'live' && liveState.cameraFollow === 'following') {
+      liveState = pauseFollowOnManualPan(liveState);
+    }
+  }
+
+  function onLiveOnlineStatusChange(): void {
+    const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    liveState = { ...liveState, isOnline: online };
+  }
+
   function onProbeVisibilityChange(): void {
     const vis = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 'hidden' : 'visible';
     probeState = recordProbeVisibility(probeState, vis);
     if (vis === 'hidden') {
       stopSimulation();
+      stopLiveLookAheadPlayback();
+      liveState = handleAppSuspension(liveState);
     } else {
-      probeNowMs = Date.now();
+      const now = Date.now();
+      probeNowMs = now;
+      liveNowMs = now;
+      liveState = handleAppForegroundReturn(liveState, now);
     }
   }
 
   function onProbePageHide(): void {
     probeState = recordProbeVisibility(probeState, 'pagehide');
     stopSimulation();
+    stopLiveLookAheadPlayback();
+    liveState = handleAppSuspension(liveState);
   }
 
   function handleResetSimToPlan(): void {
@@ -2938,6 +3313,44 @@
   })();
 
   $: probeFixEval = evaluateProbeFixQuality(probeState.lastFix, probeNowMs);
+  $: liveRouteCoords = weatherData ? currentRouteCoords() : [];
+  $: liveRouteProgress = evaluateRouteProgress({
+    fix: liveState.lastAcceptedFix,
+    coords: liveRouteCoords,
+    confirmedLegIndex: liveState.confirmedLegIndex,
+    navLog,
+    stopEntries,
+  });
+  $: liveLookAheadPoint =
+    liveState.displayMode === 'preview' && liveRouteCoords.length >= 2
+      ? computeAnchoredLookAhead({
+          coords: liveRouteCoords,
+          navLog,
+          stopEntries,
+          anchorEpochMs: liveState.previewAnchorFix?.fixTimestampMs ?? liveNowMs,
+          anchorProgress01: liveState.previewAnchorProgress01,
+          previewProgress01: liveState.previewProgress01,
+          plannedTasKt: tasKt,
+          sustainedGroundspeedKt: liveState.previewAnchorFix?.speedKt ?? null,
+          includeBeyondLanding: liveState.previewIncludeBeyondLanding,
+        })
+      : null;
+  $: liveWeatherAvail = evaluateLayerWeatherAvailability({
+    layerId: windyOverlay,
+    targetEpochMs:
+      liveState.displayMode === 'preview' && liveLookAheadPoint
+        ? liveLookAheadPoint.estimatedEpochMs
+        : liveNowMs,
+    nowMs: liveNowMs,
+    isOnline: liveState.isOnline,
+    modelLabel: windyProduct.toUpperCase(),
+    cachedAtIso: weatherData?.fetchedAt ?? null,
+  });
+  $: liveTopStatus = formatLiveTopStatus(
+    liveState,
+    liveNowMs,
+    liveLookAheadPoint?.offsetFromAnchorMin ?? null,
+  );
 
   onMount(() => {
     store.on('level', onLevelChange);
@@ -2945,10 +3358,16 @@
     store.on('overlay', onOverlayChange);
     store.on('product', onProductChange);
     singleclick.on(config.name, onMapSingleClick);
+    const mapEvt = map as unknown as { on?: (e: string, fn: () => void) => void };
+    if (typeof mapEvt.on === 'function') {
+      mapEvt.on('dragstart', onLiveMapDragStart);
+    }
     if (typeof window !== 'undefined') {
       probeState = recordProbeViewport(probeState, window.innerWidth, window.innerHeight);
       window.addEventListener('resize', onProbeViewportResize);
       window.addEventListener('pagehide', onProbePageHide);
+      window.addEventListener('online', onLiveOnlineStatusChange);
+      window.addEventListener('offline', onLiveOnlineStatusChange);
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onProbeVisibilityChange);
@@ -2977,10 +3396,19 @@
 
   onDestroy(() => {
     playback.dispose();
+    livePlayback.dispose();
     stopProbeWatch();
+    stopLiveWatchSubscription();
+    clearLiveFlightLayers();
+    const mapEvt = map as unknown as { off?: (e: string, fn: () => void) => void };
+    if (typeof mapEvt.off === 'function') {
+      mapEvt.off('dragstart', onLiveMapDragStart);
+    }
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', onProbeViewportResize);
       window.removeEventListener('pagehide', onProbePageHide);
+      window.removeEventListener('online', onLiveOnlineStatusChange);
+      window.removeEventListener('offline', onLiveOnlineStatusChange);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onProbeVisibilityChange);
@@ -3075,6 +3503,25 @@
         <button type="button" class="fs-chip fs-chip--active" on:click={handleSyncMapToPlan}>
           Sync Map
         </button>
+      </div>
+    {/if}
+
+    {#if liveBetaEnabled && liveState.displayMode !== 'off'}
+      <div class="fs-live-status-bar" data-tone={liveTopStatus.tone} role="status" aria-live="polite">
+        <div class="fs-live-status-text">
+          <strong class="fs-mono">{liveTopStatus.badge}</strong>
+          <span class="fs-note">{liveTopStatus.detail}</span>
+        </div>
+        <div class="fs-live-status-actions">
+          {#if liveState.displayMode === 'preview'}
+            <button type="button" class="fs-btn fs-btn--primary fs-touch-44" on:click={handleBackToLive}>
+              Back to Live
+            </button>
+          {/if}
+          <button type="button" class="fs-chip fs-touch-44" on:click={handleEndLiveFlight}>
+            End Live
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -4073,6 +4520,127 @@
     </div>
   {/if}
 
+  {#if liveBetaEnabled && weatherData && totalDistNm > 0}
+    <div class="fs-card fs-live-dock">
+      <div class="fs-section-head">
+        <span class="fs-label">Live Flight + Look Ahead (Beta)</span>
+        <button
+          type="button"
+          class="fs-link-btn"
+          on:click={() => (liveDetailSheetOpen = !liveDetailSheetOpen)}
+        >
+          {liveDetailSheetOpen ? 'Hide details' : 'Details'}
+        </button>
+      </div>
+
+      {#if liveState.displayMode === 'off'}
+        <div class="fs-row fs-wrap">
+          <button type="button" class="fs-btn fs-btn--primary fs-touch-44" on:click={handleStartLiveFlight}>
+            Start Live
+          </button>
+          <button type="button" class="fs-btn fs-touch-44" on:click={handleEnterLookAhead}>
+            Manual Look Ahead
+          </button>
+        </div>
+        <p class="fs-note">
+          GPS stays on-device in memory only — no upload or FlightScore sign-in required. Weather awareness only, not primary navigation or tactical storm avoidance.
+        </p>
+      {:else if liveState.displayMode === 'live'}
+        <div class="fs-row fs-wrap">
+          <button type="button" class="fs-btn fs-btn--primary fs-touch-44" on:click={handleEnterLookAhead}>
+            Look Ahead
+          </button>
+          <button type="button" class="fs-btn fs-touch-44" on:click={handleRecenterLive}>
+            Recenter
+          </button>
+        </div>
+        {#if liveState.lastLocationError}
+          <p class="fs-note fs-warn" role="alert">{liveState.lastLocationError}</p>
+        {/if}
+        {#if liveRouteProgress.status === 'off-route' || liveRouteProgress.status === 'ambiguous'}
+          <div class="fs-wp-drawer">
+            <p class="fs-note fs-warn">{liveRouteProgress.reason}</p>
+            <div class="fs-row fs-wrap">
+              {#each liveRouteCoords.slice(0, -1) as legFrom, lIdx}
+                <button
+                  type="button"
+                  class="fs-chip fs-touch-44"
+                  class:fs-chip--active={liveState.confirmedLegIndex === lIdx}
+                  on:click={() => handleConfirmActiveLeg(lIdx)}
+                >
+                  Confirm {legFrom.icao}→{liveRouteCoords[lIdx + 1]?.icao}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      {:else if liveState.displayMode === 'preview'}
+        <div class="fs-live-forecast-banner" class:fs-warn={!liveWeatherAvail.allowFutureScrub}>
+          <span class="fs-mono fs-note">
+            {#if liveLookAheadPoint}
+              <strong>{liveLookAheadPoint.fromCode}→{liveLookAheadPoint.toCode}</strong> ·
+              Est. {liveLookAheadPoint.estimatedIso.slice(11, 16)}Z (+{liveLookAheadPoint.offsetFromAnchorMin}m) ·
+              {liveLookAheadPoint.timingBasis}
+            {:else}
+              Preview ready
+            {/if}
+          </span>
+          <span class="fs-note">{liveWeatherAvail.label}</span>
+        </div>
+
+        <input
+          class="fs-slider fs-touch-44"
+          type="range"
+          min={Math.round(liveState.previewAnchorProgress01 * 100)}
+          max={Math.round((liveLookAheadPoint?.clampedMaxProgress01 ?? 1) * 100)}
+          step="2"
+          aria-label="Look Ahead route progress"
+          aria-valuetext={liveLookAheadPoint
+            ? `Preview ${liveLookAheadPoint.fromCode} to ${liveLookAheadPoint.toCode}, estimated ${liveLookAheadPoint.estimatedIso.slice(11, 16)} UTC, plus ${liveLookAheadPoint.offsetFromAnchorMin} minutes`
+            : 'Look Ahead route progress'}
+          value={Math.round(liveState.previewProgress01 * 100)}
+          on:input={(e) => handleScrubLookAhead(Number(e.currentTarget.value))}
+        />
+
+        {#if liveLookAheadPoint?.pausedAtLanding && liveLookAheadPoint.nextLandingCode}
+          <div class="fs-row fs-wrap">
+            <span class="fs-note">
+              Paused at planned landing <strong class="fs-mono">{liveLookAheadPoint.nextLandingCode}</strong>.
+            </span>
+            <button type="button" class="fs-chip fs-touch-44" on:click={handleToggleIncludeBeyondLanding}>
+              Preview later legs (separate plan)
+            </button>
+          </div>
+        {/if}
+
+        <div class="fs-row fs-wrap">
+          <button
+            type="button"
+            class={liveState.previewPlaying ? 'fs-stop-btn fs-touch-44' : 'fs-btn fs-touch-44'}
+            on:click={handleToggleLookAheadPlay}
+          >
+            {liveState.previewPlaying ? '■ Stop' : '▶ Play'}
+          </button>
+          <button type="button" class="fs-btn fs-btn--primary fs-touch-44" on:click={handleBackToLive}>
+            Back to Live
+          </button>
+        </div>
+      {/if}
+
+      {#if liveDetailSheetOpen}
+        <div class="fs-wp-drawer">
+          <p class="fs-mono fs-note">
+            ACTUAL: {liveState.lastAcceptedFix ? `${liveState.locationQuality.toUpperCase()} (±${Math.round(liveState.lastAcceptedFix.accuracyM)}m${liveState.lastAcceptedFix.speedKt != null ? `, ${liveState.lastAcceptedFix.speedKt}kt GS` : ''})` : 'No fresh fix'}
+            · Route: {liveRouteProgress.reason}
+          </p>
+          <p class="fs-note">
+            Weather awareness only — not primary navigation, tactical storm avoidance, or a complete briefing.
+          </p>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if weatherData && totalDistNm > 0}
     <div class="fs-card">
       <div class="fs-section-head">
@@ -5023,7 +5591,7 @@
     </p>
   </div>
 
-  <!-- Stage 0 (Gate 1) Flag-Gated Platform Probe -->
+  <!-- Stage 0 (Gate 1) Flag-Gated Platform Probe & Live Flight Beta Opt-In -->
   <div class="fs-card">
     <div class="fs-section-head">
       <button
@@ -5031,9 +5599,16 @@
         class="fs-collapse-btn"
         on:click={() => (showLiveBetaProbe = !showLiveBetaProbe)}
       >
-        {showLiveBetaProbe ? '▾' : '▸'} Live Beta · Gate 1 Platform Probe
+        {showLiveBetaProbe ? '▾' : '▸'} Live Flight Beta &amp; Gate 1 Probe
       </button>
-      <span class="fs-wp-badge">Flag-gated</span>
+      <button
+        type="button"
+        class="fs-chip"
+        class:fs-chip--active={liveBetaEnabled}
+        on:click={handleToggleLiveBetaFlag}
+      >
+        {liveBetaEnabled ? 'Beta ON' : 'Enable Beta'}
+      </button>
     </div>
     {#if showLiveBetaProbe}
       <p class="fs-note">
@@ -6023,5 +6598,51 @@
   }
   .fs-touch-44 {
     min-height: 44px;
+  }
+  .fs-live-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--fs-border-strong);
+    background: var(--fs-card-mid);
+  }
+  .fs-live-status-bar[data-tone='live'] {
+    border-color: rgba(56, 189, 248, 0.7);
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .fs-live-status-bar[data-tone='preview'] {
+    border-color: rgba(250, 204, 21, 0.7);
+    background: rgba(250, 204, 21, 0.14);
+  }
+  .fs-live-status-bar[data-tone='warn'] {
+    border-color: rgba(235, 92, 82, 0.75);
+    background: rgba(235, 92, 82, 0.16);
+  }
+  .fs-live-status-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .fs-live-status-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .fs-live-dock {
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .fs-live-forecast-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--fs-sunk);
+    border: 1px solid var(--fs-border);
   }
 </style>

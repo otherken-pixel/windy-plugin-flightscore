@@ -3477,6 +3477,19 @@
           <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
           <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
         </div>
+        {#if assessment.modelAdvisories.length}
+          <div class="fs-model-advisory" role="note" aria-label="Windy model advisory">
+            <span class="fs-model-advisory-tag">Model advisory · not used for risk band</span>
+            <ul class="fs-model-advisory-list">
+              {#each assessment.modelAdvisories.slice(0, 4) as advisory}
+                <li class="fs-note fs-warn">{advisory}</li>
+              {/each}
+            </ul>
+            {#if assessment.modelAdvisories.length > 4}
+              <p class="fs-note">+{assessment.modelAdvisories.length - 4} more in station evidence</p>
+            {/if}
+          </div>
+        {/if}
         {#if assessment.coverageIssues.length}
           <p class="fs-note">Coverage: {assessment.coverageIssues[0]}</p>
         {/if}
@@ -4948,11 +4961,15 @@
             type="button"
             class="fs-slot"
             data-band={slot.band}
-            title={`${slot.labelZ} (${slot.sourceKind}): ${slot.band} — ${slot.limiter}`}
+            title={`${slot.labelZ} (${slot.sourceKind}): ${slot.band} — ${slot.limiter}${slot.modelAdvisories.length ? ` · Model advisory: ${slot.modelAdvisories.join('; ')}` : ''}`}
+            aria-label={`${slot.labelZ}: ${slot.band}, ${slot.limiter}${slot.modelAdvisories.length ? `, model advisory ${slot.modelAdvisories.join('; ')}` : ''}`}
             on:click={() => handleSelectWindowSlot(slot)}
           >
             <span class="fs-mono fs-slot-hr">{slot.labelZ}</span>
             <span class="fs-slot-dot" data-band={slot.band}></span>
+            {#if slot.modelAdvisories.length}
+              <span class="fs-slot-advisory" aria-hidden="true">!</span>
+            {/if}
           </button>
         {/each}
       </div>
@@ -5332,7 +5349,7 @@
               on:click={() => handlePanToStation(st.icao)}
             >
               <span class="fs-mono"><strong>{st.icao}</strong>{#if st.roleLabel} ({st.roleLabel}){/if} · {formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}</span>
-              <span class="fs-note">{st.exceedances[0] ?? st.coverageIssues[0] ?? st.sourceBadge}</span>
+              <span class="fs-note">{st.exceedances[0] ?? (st.modelAdvisories[0] ? `Model advisory: ${st.modelAdvisories[0]}` : null) ?? st.coverageIssues[0] ?? st.sourceBadge}</span>
             </button>
           </li>
         {/each}
@@ -6090,6 +6107,29 @@
     color: var(--fs-ink);
   }
   .fs-disclaimer,
+  .fs-model-advisory {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-left: 3px solid var(--fs-mod);
+    background: var(--fs-tmod);
+    border-radius: 4px;
+  }
+  .fs-model-advisory-tag {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+  }
+  .fs-model-advisory-list {
+    margin: 4px 0 0;
+    padding-left: 16px;
+  }
+  .fs-slot-advisory {
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--fs-mod);
+    line-height: 1;
+  }
   .fs-note {
     margin: 0;
     font-size: 11px;

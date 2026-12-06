@@ -29,6 +29,8 @@ export interface DepartureWindowSlot {
   limiter: string;
   coveredCount: number;
   totalStations: number;
+  /** Windy model findings for this hour. Display-only: never set or raise `band`. */
+  modelAdvisories: string[];
 }
 
 const CAT_SEVERITY: Record<string, number> = {
@@ -99,8 +101,8 @@ export function evaluateDepartureWindow(
     let modelCount = 0;
     let worstSeverity = 0;
     let worstCat = 'VFR';
-    let hasSevereModelHazard = false;
     const exceedances: string[] = [];
+    const modelAdvisories: string[] = [];
 
     for (const { st, offsetMin } of evalEntries) {
       const runways = st.airport?.runways ?? [];
@@ -167,26 +169,23 @@ export function evaluateDepartureWindow(
           coveredCount += 1;
           modelCount += 1;
 
-          const sev = CAT_SEVERITY[model.flightCategory] ?? 0;
-          if (sev > worstSeverity) {
-            worstSeverity = sev;
-            worstCat = model.flightCategory;
+          // Model findings are advisories only: they never set or raise the slot band.
+          const cat = model.flightCategory;
+          if ((!isIfr && (cat === 'IFR' || cat === 'LIFR')) || (isIfr && cat === 'LIFR')) {
+            modelAdvisories.push(`${st.icao} ${cat} (${model.modelLabel})`);
           }
-
           if (model.freezingPrecip) {
-            hasSevereModelHazard = true;
-            exceedances.push(`${st.icao} freezing precip (${model.modelLabel})`);
+            modelAdvisories.push(`${st.icao} freezing precip (${model.modelLabel})`);
           }
           if (model.convectiveRisk) {
-            hasSevereModelHazard = true;
-            exceedances.push(`${st.icao} convective risk (${model.modelLabel})`);
+            modelAdvisories.push(`${st.icao} convective risk (${model.modelLabel})`);
           }
           if (model.ceilingFt != null && model.ceilingFt < minCeil) {
-            exceedances.push(`${st.icao} est ceil ${model.ceilingFt} ft`);
+            modelAdvisories.push(`${st.icao} est ceil ${model.ceilingFt} ft (${model.modelLabel})`);
           }
           const peakWind = Math.max(model.windKt ?? 0, model.gustKt ?? 0);
           if (peakWind > minimums.maxWindKt) {
-            exceedances.push(`${st.icao} wind ${peakWind} kt`);
+            modelAdvisories.push(`${st.icao} wind ${peakWind} kt (${model.modelLabel})`);
           }
           if (model.bestRunway?.available && model.bestRunway.crosswindKt != null) {
             const peakXw = Math.max(
@@ -194,11 +193,11 @@ export function evaluateDepartureWindow(
               model.bestRunway.gustCrosswindKt ?? 0,
             );
             if (peakXw > minimums.maxCrosswindKt) {
-              exceedances.push(`${st.icao} XW ${peakXw} kt`);
+              modelAdvisories.push(`${st.icao} XW ${peakXw} kt (${model.modelLabel})`);
             }
           }
           if (model.fogRisk) {
-            exceedances.push(`${st.icao} fog/low spread`);
+            modelAdvisories.push(`${st.icao} fog/low spread (${model.modelLabel})`);
           }
         }
       }
@@ -215,6 +214,7 @@ export function evaluateDepartureWindow(
         limiter: 'No TAF or model coverage for this hour',
         coveredCount,
         totalStations: evalEntries.length,
+        modelAdvisories: [],
       });
       continue;
     }
@@ -229,12 +229,15 @@ export function evaluateDepartureWindow(
     const srcSuffix =
       sourceKind === 'MODEL' ? ' (Model)' : sourceKind === 'PROXY_TAF' ? ' (Nearby TAF)' : ' (TAF)';
 
+    // Band comes from official TAF / nearby TAF only. Windy model hours are capped at
+    // Moderate Risk and their findings are advisories (never Low, never raised to High).
+    const officialCount = tafCount + proxyTafCount;
     let band: PreviewBandLabel = 'Low Risk';
     let limiter = `${worstCat}${srcSuffix}`;
 
-    if (hasSevereModelHazard) {
-      band = 'High Risk';
-      limiter = exceedances[0] ?? `Hazard${srcSuffix}`;
+    if (officialCount === 0) {
+      band = 'Moderate Risk';
+      limiter = modelAdvisories[0] ? `Model advisory: ${modelAdvisories[0]}` : `No official forecast${srcSuffix}`;
     } else if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
       band = 'High Risk';
       limiter = `${worstCat} for VFR${srcSuffix}`;
@@ -247,9 +250,9 @@ export function evaluateDepartureWindow(
     } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
       band = 'Moderate Risk';
       limiter = `${worstCat}${srcSuffix}`;
-    } else if (coveredCount < stations.length) {
+    } else if (officialCount < evalEntries.length) {
       band = 'Moderate Risk';
-      limiter = `Partial coverage (${coveredCount}/${stations.length})`;
+      limiter = `Official forecast for ${officialCount}/${evalEntries.length} stations`;
     }
 
     slots.push({
@@ -261,7 +264,8 @@ export function evaluateDepartureWindow(
       sourceKind,
       limiter,
       coveredCount,
-      totalStations: stations.length,
+      totalStations: evalEntries.length,
+      modelAdvisories: [...new Set(modelAdvisories)],
     });
   }
 

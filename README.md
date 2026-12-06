@@ -7,6 +7,7 @@ A Windy.com companion plugin for general aviation pilots that overlays a planned
 - **Windy TOS:** Windy forecast data (`@windy/fetch` / interpolator) is never sent to FlightScore servers or fed into FlightScore scoring. All weather previews use official FAA/NOAA METAR/TAF and NASR runway data served by `windy-plugin-api`.
 - **No unsolicited Windy state changes:** Windy `level`, `timestamp`, and `overlay` are only updated on explicit pilot clicks.
 - **FlightScore scoring contract:** Displays `Low Risk` / `Moderate Risk` / `High Risk` / `Unavailable` + headline limiter. Never prints a 0–100 score. Missing or stale feeds remain visibly unavailable.
+- **Model data is display-only:** Risk bands come from official METAR / TAF / nearby TAF only. Official TAF may show `Low Risk`. Hours or stations covered only by a Windy model (ECMWF, GFS, …) are capped at `Moderate Risk` and never shown as `Low Risk`; model findings (IFR, convection, freezing precipitation, minimums) appear as a separate **Model advisory** and never raise the band.
 
 ## Local Development
 

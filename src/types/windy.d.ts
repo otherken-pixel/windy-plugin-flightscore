@@ -7,6 +7,7 @@ interface WindyLeafletLayer {
 
 interface WindyLeafletMap {
   setView(center: [number, number], zoom: number): void;
+  getZoom(): number;
   fitBounds(bounds: [[number, number], [number, number]], opts?: Record<string, unknown>): void;
   removeLayer(layer: WindyLeafletLayer): void;
 }

@@ -1,0 +1,11 @@
+{
+  "upstream": "otherken-pixel/flightscore packages/scoring-core/src",
+  "note": "Vendored copy. Do not edit here; change scoring-core upstream, copy the files, then run npm run check:scoring -- --update.",
+  "files": {
+    "constants.ts": "3fd9bafcaba5af6881e4a43eca2fa02bd345ec3a3e872390fb75799b39b55214",
+    "limiterPicker.ts": "b3bdb077271d585991a0873959cd7cfb0c1ec9d3c00223eafec027fce523edc7",
+    "riskBands.ts": "c10362c04519888955c7bad3a8caf3b61267b891b6b23994608818379ddb31b5",
+    "routeWeatherScore.ts": "21d6816d0152f9107145d547dc64bd69a2be194b2705238de81a335fe51681eb",
+    "types.ts": "42429b91e53d867e51407b7c229312634c45d1811392ac2f98bcc64ad6bc4c03"
+  }
+}

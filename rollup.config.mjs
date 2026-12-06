@@ -45,6 +45,9 @@ const config = [
     },
     plugins: [
       ...basePlugins(),
+      // Production plugin.js is minified too: the gallery upload ships both files and
+      // Windy's docs do not say which one it loads. Dev (SERVE) stays readable with maps.
+      ...(isServe ? [] : [terser()]),
       ...(isServe
         ? [
             serve({

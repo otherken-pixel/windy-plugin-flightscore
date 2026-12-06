@@ -4,6 +4,7 @@
   import { map, type WindyLeafletLayer } from '@windy/map';
   import { singleclick, type SingleClickEvent } from '@windy/singleclick';
   import store from '@windy/store';
+  import DepartureWindowStrip from './components/DepartureWindowStrip.svelte';
   import FlightScoreLogo from './components/FlightScoreLogo.svelte';
   import config from './pluginConfig';
   import {
@@ -51,7 +52,6 @@
   import { evaluateDepartureWindow, type DepartureWindowSlot } from './lib/departureWindow';
   import {
     evaluateAllRunwayEnds,
-    extractMetarWind,
     type RunwayEndWindComponent,
   } from './lib/runwayWind';
   import {
@@ -61,7 +61,6 @@
     formatAltShort,
     formatFlightLevelOrFt,
     trueToMagneticCourseDeg,
-    type AltitudeBandMode,
   } from './lib/faaAltitudes';
   import {
     applyRemoteMinimumsToLocal,
@@ -193,11 +192,6 @@
     parseWindyPluginUrlParams,
   } from './lib/routeShare';
   import { parseSharedBriefId } from './lib/sharedBriefLink';
-  import {
-    buildSweetSpotMatrix,
-    type SweetSpotCell,
-    type SweetSpotMatrix,
-  } from './lib/sweetSpotMatrix';
   import {
     parseWindyProfileColumn,
     projectPirepsOntoProfile,
@@ -373,13 +367,6 @@
   let selectedFuelAirport: CorridorFuelAirport | null = null;
   let ascLayers: WindyLeafletLayer[] = [];
   let fuelLayers: WindyLeafletLayer[] = [];
-  let altitudeBand: AltitudeBandMode =
-    cruiseAltFt >= 18000 && flightRules === 'IFR'
-      ? 'flightLevels'
-      : cruiseAltFt >= 11000
-        ? 'turbo'
-        : 'standard';
-  let lastMinFreezingFt: number | null = null;
   let selectedPirep: ProjectedPirep | null = null;
   let profileClickStatus: string | null = null;
   let modelAgreement: ModelAgreementSummary | null = null;
@@ -400,7 +387,6 @@
   let assessment: RoutePreviewAssessment | null = null;
   let windowSlots: DepartureWindowSlot[] = [];
   let altitudeOptions: AltitudeOptionRow[] = [];
-  let sweetSpot: SweetSpotMatrix | null = null;
   let verticalProfile: VerticalProfileModel | null = null;
   let totalDistNm = 0;
 
@@ -1654,7 +1640,6 @@
       windTracker.invalidate();
       altitudeOptions = [];
       legWinds = {};
-      sweetSpot = null;
       verticalProfile = null;
       return;
     }
@@ -1748,7 +1733,6 @@
     if (coords.length < 2) {
       altitudeOptions = [];
       legWinds = {};
-      sweetSpot = null;
       verticalProfile = null;
       return;
     }
@@ -1953,23 +1937,6 @@
       }
       modelAgreement = compareModelSnapshots(modelSnaps);
 
-      const minFrz = samples.reduce<number | null>(
-        (min, s) =>
-          s.freezingLevelFt != null && (min == null || s.freezingLevelFt < min)
-            ? s.freezingLevelFt
-            : min,
-        null,
-      );
-      lastMinFreezingFt = minFrz;
-      sweetSpot = buildSweetSpotMatrix({
-        windowSlots,
-        altitudeOptions,
-        freezingLevelFt: minFrz,
-        altitudeBand,
-        flightRules,
-        magneticCourseDeg: activeMagCourseDeg,
-      });
-
       const projectedPireps = shouldShowLivePirepsAndSigmets()
         ? projectPirepsOntoProfile(profileCoords, hazardsData?.pireps ?? [])
         : [];
@@ -2021,7 +1988,6 @@
       assessment = null;
       navLog = null;
       windowSlots = [];
-      sweetSpot = null;
       verticalProfile = null;
       return;
     }
@@ -2037,7 +2003,6 @@
       totalDistNm = 0;
       navLog = null;
       altitudeOptions = [];
-      sweetSpot = null;
       verticalProfile = null;
       vfrAlternates = [];
       assessment = evaluateRoutePreview(
@@ -2116,16 +2081,6 @@
         offsetFromEtdMin: o.offsetFromEtdMin,
       })),
     );
-    if (altitudeOptions.length) {
-      sweetSpot = buildSweetSpotMatrix({
-        windowSlots,
-        altitudeOptions,
-        freezingLevelFt: lastMinFreezingFt,
-        altitudeBand,
-        flightRules,
-        magneticCourseDeg: activeMagCourseDeg,
-      });
-    }
     vfrAlternates = selectVfrBailoutAlternates({
       candidates: rawAlternateCandidates,
       routeCoords: coords,
@@ -2154,7 +2109,6 @@
     windowSlots = [];
     altitudeOptions = [];
     altitudeWindCoverageNotice = null;
-    sweetSpot = null;
     verticalProfile = null;
     departureComparison = null;
     modelAgreement = null;
@@ -2163,7 +2117,6 @@
     selectedStationIcao = null;
     loadedRouteKey = '';
     lastFittedRouteKey = '';
-    lastMinFreezingFt = null;
     clearMapOverlay();
   }
 
@@ -2772,40 +2725,9 @@
     recomputeAssessment(false);
   }
 
-  function handleSelectSweetSpotCell(cell: SweetSpotCell): void {
-    setEtdFromEpochMs(cell.epochMs);
-    cruiseAltFt = cell.altitudeFt;
-    store.set('timestamp', cell.epochMs);
-    store.set('level', cell.levelCode);
-    recomputeAssessment(false);
-  }
-
   function handleUseMapTime(): void {
     setEtdFromEpochMs(windyTimestamp);
     recomputeAssessment(false);
-  }
-
-  function handleToggleTurboBand(): void {
-    if (flightRules === 'IFR') {
-      altitudeBand =
-        altitudeBand === 'standard'
-          ? 'turbo'
-          : altitudeBand === 'turbo'
-            ? 'flightLevels'
-            : 'standard';
-    } else {
-      altitudeBand = altitudeBand === 'standard' ? 'turbo' : 'standard';
-    }
-    if (windowSlots.length) {
-      sweetSpot = buildSweetSpotMatrix({
-        windowSlots,
-        altitudeOptions,
-        freezingLevelFt: lastMinFreezingFt,
-        altitudeBand,
-        flightRules,
-        magneticCourseDeg: activeMagCourseDeg,
-      });
-    }
   }
 
   function handleSelectAltitudeRow(row: AltitudeOptionRow): void {
@@ -3477,6 +3399,22 @@
           <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
           <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
         </div>
+        {#if assessment.modelAdvisories.length}
+          <div class="fs-model-advisory" role="note" aria-label="Windy model advisory">
+            <span class="fs-model-advisory-tag">
+              Model advisory ({assessment.modelAdvisories.length}) · not used for risk band
+            </span>
+            <!-- Scrollable regions must be keyboard-focusable (axe: scrollable-region-focusable). -->
+            <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+            <div class="fs-model-advisory-scroll" role="region" tabindex="0" aria-label="Model advisories">
+              <ul class="fs-model-advisory-list">
+                {#each assessment.modelAdvisories as advisory}
+                  <li class="fs-note fs-warn">{advisory}</li>
+                {/each}
+              </ul>
+            </div>
+          </div>
+        {/if}
         {#if assessment.coverageIssues.length}
           <p class="fs-note">Coverage: {assessment.coverageIssues[0]}</p>
         {/if}
@@ -4942,20 +4880,7 @@
       <div class="fs-section-head">
         <span class="fs-label">Departure Window (click hour to sync Windy)</span>
       </div>
-      <div class="fs-window-strip">
-        {#each windowSlots as slot}
-          <button
-            type="button"
-            class="fs-slot"
-            data-band={slot.band}
-            title={`${slot.labelZ} (${slot.sourceKind}): ${slot.band} — ${slot.limiter}`}
-            on:click={() => handleSelectWindowSlot(slot)}
-          >
-            <span class="fs-mono fs-slot-hr">{slot.labelZ}</span>
-            <span class="fs-slot-dot" data-band={slot.band}></span>
-          </button>
-        {/each}
-      </div>
+      <DepartureWindowStrip slots={windowSlots} onSelect={handleSelectWindowSlot} />
       <p class="fs-note">Departure timing and altitude winds are shown separately; combined Sweet Spot star is disabled.</p>
     </div>
   {/if}
@@ -5332,7 +5257,7 @@
               on:click={() => handlePanToStation(st.icao)}
             >
               <span class="fs-mono"><strong>{st.icao}</strong>{#if st.roleLabel} ({st.roleLabel}){/if} · {formatShortUtcStamp(Date.parse(st.evaluatedAtIso))}</span>
-              <span class="fs-note">{st.exceedances[0] ?? st.coverageIssues[0] ?? st.sourceBadge}</span>
+              <span class="fs-note">{st.exceedances[0] ?? (st.modelAdvisories[0] ? `Model advisory: ${st.modelAdvisories[0]}` : null) ?? st.coverageIssues[0] ?? st.sourceBadge}</span>
             </button>
           </li>
         {/each}
@@ -5820,18 +5745,6 @@
     flex-direction: column;
     gap: 8px;
   }
-  .fs-band-card {
-    border-left: 3px solid var(--fs-ink3);
-  }
-  .fs-band-card[data-band='Low Risk'] {
-    border-left-color: var(--fs-low);
-  }
-  .fs-band-card[data-band='Moderate Risk'] {
-    border-left-color: var(--fs-mod);
-  }
-  .fs-band-card[data-band='High Risk'] {
-    border-left-color: var(--fs-high);
-  }
   .fs-route-row {
     display: flex;
     align-items: flex-end;
@@ -5856,11 +5769,6 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
-  }
-  .fs-grid-4 {
-    display: grid;
-    grid-template-columns: 1.1fr 0.85fr 0.85fr 0.9fr;
-    gap: 5px;
   }
   .fs-svg--interactive {
     cursor: crosshair;
@@ -5972,12 +5880,6 @@
     border-color: var(--fs-ink);
     font-weight: 700;
   }
-  .fs-band-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-  }
   .fs-band-pills {
     display: flex;
     align-items: center;
@@ -6002,17 +5904,6 @@
     border-color: rgba(155, 189, 236, 0.45);
     color: var(--fs-blue);
     background: rgba(155, 189, 236, 0.12);
-  }
-  .fs-matrix-colhead {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    line-height: 1.1;
-  }
-  .fs-matrix-src {
-    font-size: 8px;
-    color: var(--fs-ink3);
-    letter-spacing: 0.02em;
   }
   .fs-navlog-list {
     display: flex;
@@ -6083,13 +5974,30 @@
     color: var(--fs-high);
     border-color: rgba(255, 154, 146, 0.38);
   }
-  .fs-limiter {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--fs-ink);
+  .fs-model-advisory {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-left: 3px solid var(--fs-mod);
+    background: var(--fs-tmod);
+    border-radius: 4px;
   }
-  .fs-disclaimer,
+  .fs-model-advisory-tag {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+  }
+  /* Bounded: the advisory box sits in the sticky route header and must not cover the pane. */
+  .fs-model-advisory-scroll {
+    margin-top: 4px;
+    max-height: 4.5em;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .fs-model-advisory-list {
+    margin: 0;
+    padding-left: 16px;
+  }
   .fs-note {
     margin: 0;
     font-size: 11px;
@@ -6104,90 +6012,6 @@
     background: var(--fs-thigh);
     color: var(--fs-high);
     font-size: 12px;
-  }
-  .fs-matrix {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .fs-matrix-row {
-    display: grid;
-    grid-template-columns: 34px repeat(6, 1fr);
-    gap: 4px;
-    align-items: center;
-  }
-  .fs-matrix-head {
-    font-size: 10px;
-    color: var(--fs-ink3);
-    text-align: center;
-  }
-  .fs-matrix-alt {
-    font-size: 10px;
-    font-weight: 700;
-    color: var(--fs-ink2);
-  }
-  .fs-matrix-cell {
-    height: 26px;
-    border-radius: 6px;
-    border: 1px solid var(--fs-border);
-    background: var(--fs-card-mid);
-    color: var(--fs-ink);
-    font-size: 11px;
-    cursor: pointer;
-    padding: 0;
-  }
-  .fs-matrix-cell[data-band='Low Risk'] {
-    background: var(--fs-tlow);
-    color: var(--fs-low);
-    border-color: rgba(142, 212, 143, 0.35);
-  }
-  .fs-matrix-cell[data-band='Moderate Risk'] {
-    background: var(--fs-tmod);
-    color: var(--fs-mod);
-    border-color: rgba(232, 184, 78, 0.35);
-  }
-  .fs-matrix-cell[data-band='High Risk'] {
-    background: var(--fs-thigh);
-    color: var(--fs-high);
-    border-color: rgba(255, 154, 146, 0.35);
-  }
-  .fs-window-strip {
-    display: flex;
-    gap: 5px;
-    overflow-x: auto;
-    padding-bottom: 2px;
-  }
-  .fs-slot {
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    padding: 6px 8px;
-    border-radius: 10px;
-    border: 1px solid var(--fs-border);
-    background: var(--fs-sunk);
-    color: var(--fs-ink);
-    cursor: pointer;
-  }
-  .fs-slot-hr {
-    font-size: 10px;
-    font-weight: 600;
-  }
-  .fs-slot-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--fs-ink3);
-  }
-  .fs-slot-dot[data-band='Low Risk'] {
-    background: var(--fs-low);
-  }
-  .fs-slot-dot[data-band='Moderate Risk'] {
-    background: var(--fs-mod);
-  }
-  .fs-slot-dot[data-band='High Risk'] {
-    background: var(--fs-high);
   }
   .fs-alt-table {
     display: flex;

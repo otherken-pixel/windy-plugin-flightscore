@@ -128,6 +128,11 @@ export interface StationEvaluation {
   modelOutlook: WindyModelStationOutlook | null;
   densityAltitude: DensityAltitudeResult;
   exceedances: string[];
+  /**
+   * Windy model findings (minimums, IFR, convective / freezing precip). Display-only:
+   * they never set or raise the risk band (FlightScore display-only-layer rule).
+   */
+  modelAdvisories: string[];
   coverageIssues: string[];
   unavailableNotice: string | null;
 }
@@ -148,6 +153,8 @@ export interface RoutePreviewAssessment {
   coverageIssues: string[];
   coverageSummary: string;
   missingWeatherCount: number;
+  /** Route-level Windy model advisories, shown beside (never folded into) the band. */
+  modelAdvisories: string[];
 }
 
 const NEAR_TERM_METAR_MS = 3 * 3_600_000;
@@ -322,6 +329,7 @@ export function evaluateRoutePreview(
   const evaluations: StationEvaluation[] = [];
   const allExceedances: string[] = [];
   const allCoverageIssues: string[] = [];
+  const allModelAdvisories: string[] = [];
   let missingWeatherCount = 0;
   let officialCount = 0;
   let modelCount = 0;
@@ -454,6 +462,7 @@ export function evaluateRoutePreview(
     });
 
     const exceedances: string[] = [];
+    const modelAdvisories: string[] = [];
     const stationCoverageIssues: string[] = [];
 
     // Decide primary ETD weather source tier for this station
@@ -569,7 +578,13 @@ export function evaluateRoutePreview(
         );
       }
 
-      exceedances.push(...evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums));
+      // Model findings are advisories only: they never set or raise the band.
+      modelAdvisories.push(...evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums));
+      const cat = modelOutlook.flightCategory;
+      if ((flightRules === 'VFR' && (cat === 'IFR' || cat === 'LIFR')) || (flightRules === 'IFR' && cat === 'LIFR')) {
+        modelAdvisories.push(`${st.icao}: ${cat} conditions in ${modelOutlook.modelLabel} model`);
+      }
+
     } else {
       missingWeatherCount += 1;
       unavailableNotice = st.metarUnavailableReason ?? st.tafUnavailableReason ?? 'Weather unavailable';
@@ -577,6 +592,7 @@ export function evaluateRoutePreview(
     }
 
     allExceedances.push(...exceedances);
+    allModelAdvisories.push(...new Set(modelAdvisories));
     allCoverageIssues.push(...stationCoverageIssues);
     evaluations.push({
       occurrenceId,
@@ -601,6 +617,7 @@ export function evaluateRoutePreview(
       modelOutlook,
       densityAltitude,
       exceedances,
+      modelAdvisories: [...new Set(modelAdvisories)],
       coverageIssues: stationCoverageIssues,
       unavailableNotice,
     });
@@ -625,6 +642,7 @@ export function evaluateRoutePreview(
       coverageIssues: allCoverageIssues,
       coverageSummary: allCoverageIssues[0] ?? 'Weather unavailable for all route stations',
       missingWeatherCount,
+      modelAdvisories: allModelAdvisories,
     };
   }
 
@@ -654,25 +672,17 @@ export function evaluateRoutePreview(
         scored.limitingFactor ??
         'Conditions within weather preview limits';
 
-      // Check if any model-only station introduces severe hazards
-      const hasSevereModelHazard = evaluations.some(
-        (e) =>
-          e.sourceTier === 'MODEL' &&
-          (e.modelOutlook?.freezingPrecip ||
-            e.modelOutlook?.convectiveRisk ||
-            (!isIfr && (e.flightCategory === 'IFR' || e.flightCategory === 'LIFR')) ||
-            (isIfr && e.flightCategory === 'LIFR')),
-      );
-      if (hasSevereModelHazard) {
-        band = 'high';
-      }
-
+      // Model-only stations are display-only: they never raise the band, but a station the
+      // official feeds did not cover keeps the route out of Low Risk (same as missing data).
       if (allExceedances.length > 0) {
         if (band === 'low') band = 'moderate';
         headlineLimiter = allExceedances[0];
       } else if (missingWeatherCount > 0 && band === 'low') {
         band = 'moderate';
         headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
+      } else if (modelCount > 0 && band === 'low') {
+        band = 'moderate';
+        headlineLimiter = `No official weather at ${modelCount} route station${modelCount > 1 ? 's' : ''} (model estimate only)`;
       }
 
       return {
@@ -686,24 +696,25 @@ export function evaluateRoutePreview(
         coverageIssues: allCoverageIssues,
         coverageSummary,
         missingWeatherCount,
+        modelAdvisories: allModelAdvisories,
       };
     }
   }
 
-  // Path B: Future ETD (TAF / Nearby TAF / Windy Model) or AWC METAR fallback evaluation
+  // Path B: Future ETD (TAF / Nearby TAF) or AWC METAR fallback evaluation.
+  // The band comes from official feeds only; Windy model stations are display-only advisories.
   let worstSeverity = -1;
   let worstCat: FlightCategory | 'UNAVAILABLE' = 'UNAVAILABLE';
-  let hasSevereHazard = false;
+  const officialEvaluations = coveredEvaluations.filter((e) => e.sourceTier !== 'MODEL');
+  const modelEvaluations = coveredEvaluations.filter((e) => e.sourceTier === 'MODEL');
+  const modelHasCategory = modelEvaluations.some((e) => e.flightCategory !== 'UNAVAILABLE');
 
-  for (const ev of coveredEvaluations) {
+  for (const ev of officialEvaluations) {
     if (ev.flightCategory === 'UNAVAILABLE') continue;
     const sev = CAT_SEVERITY[ev.flightCategory] ?? 0;
     if (sev > worstSeverity) {
       worstSeverity = sev;
       worstCat = ev.flightCategory;
-    }
-    if (ev.sourceTier === 'MODEL' && (ev.modelOutlook?.freezingPrecip || ev.modelOutlook?.convectiveRisk)) {
-      hasSevereHazard = true;
     }
   }
 
@@ -713,10 +724,7 @@ export function evaluateRoutePreview(
       ? 'No concerns found in checked data (see coverage gaps)'
       : 'No concerns found in checked official forecast';
 
-  if (hasSevereHazard) {
-    band = 'High Risk';
-    headlineLimiter = allExceedances[0] ?? 'Severe convective or freezing precip risk in model outlook';
-  } else if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
+  if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
     band = 'High Risk';
     headlineLimiter = allExceedances[0] ?? `${worstCat} conditions forecast for VFR flight`;
   } else if (isIfr && worstCat === 'LIFR') {
@@ -725,6 +733,14 @@ export function evaluateRoutePreview(
   } else if (allExceedances.length > 0) {
     band = allExceedances.length >= 2 ? 'High Risk' : 'Moderate Risk';
     headlineLimiter = allExceedances[0];
+  } else if (worstCat === 'UNAVAILABLE' && modelHasCategory) {
+    // No official forecast at ETD: a model estimate can never verify official visibility or
+    // minimums, so cap at Moderate Risk. Model hazards appear as advisories, not as the band.
+    band = 'Moderate Risk';
+    headlineLimiter =
+      allModelAdvisories.length > 0
+        ? `No official forecast at ETD — see ${modelLabelUsed ?? 'model'} advisories`
+        : `No concerns found in checked ${modelLabelUsed ?? 'model'} fields (official visibility not checked)`;
   } else if (worstCat === 'UNAVAILABLE') {
     // Wind-only model or missing ceiling/visibility on every station — NEVER claim VFR / Low Risk / within minimums
     band = 'Unavailable';
@@ -733,10 +749,9 @@ export function evaluateRoutePreview(
   } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
     band = 'Moderate Risk';
     headlineLimiter = `${worstCat} conditions forecast at crossing time`;
-  } else if (outlookSource === 'MODEL') {
-    // Model cannot verify official visibility or minimums — cap at Moderate Risk, never claim "within minimums"
+  } else if (modelEvaluations.length > 0) {
     band = 'Moderate Risk';
-    headlineLimiter = `No concerns found in checked ${modelLabelUsed ?? 'model'} fields (official visibility not checked)`;
+    headlineLimiter = `No official forecast at ${modelEvaluations.length} route station${modelEvaluations.length > 1 ? 's' : ''} (model estimate only)`;
   } else if (missingWeatherCount > 0) {
     band = 'Moderate Risk';
     headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
@@ -753,5 +768,6 @@ export function evaluateRoutePreview(
     coverageIssues: allCoverageIssues,
     coverageSummary,
     missingWeatherCount,
+    modelAdvisories: allModelAdvisories,
   };
 }

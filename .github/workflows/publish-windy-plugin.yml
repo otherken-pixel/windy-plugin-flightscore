@@ -6,6 +6,13 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-windy-plugin
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -14,9 +21,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: npm install
-      - run: npm run typecheck
-      - run: npm run build
+          cache: npm
+      - run: npm ci
+      # check:version also fails when the pushed tag does not equal v<package.json version>.
+      - run: npm run verify
       - name: Package and upload to Windy
         env:
           WINDY_API_KEY: ${{ secrets.WINDY_API_KEY }}

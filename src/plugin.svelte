@@ -5500,6 +5500,22 @@
   {/if}
 
   {#if activeTab === 'brief'}
+  <div class="fs-card fs-value-card">
+    <div class="fs-section-head">
+      <strong class="fs-value-title">Why finish your brief in FlightScore?</strong>
+      <span class="fs-wp-badge">Full Preflight</span>
+    </div>
+    <p class="fs-note">
+      Windy is great for exploring weather maps. Open your route in <strong>FlightScore</strong> for a complete, pilot-specific preflight brief:
+    </p>
+    <ul class="fs-value-list">
+      <li><strong>Official NOTAMs &amp; FAA/Leidos Briefing:</strong> Airport, runway closure, FDC NOTAMs, TFRs, and a timestamped briefing record.</li>
+      <li><strong>Your Real Aircraft, W&amp;B &amp; Performance:</strong> Takeoff/landing distances, density-altitude climb margins, weight &amp; balance envelope, and aircraft-specific fuel reserves.</li>
+      <li><strong>Personalized Risk &amp; AI Copilot:</strong> Scores weather, terrain, night/IFR currency, and your personal minimums together — plus route-specific AI Q&amp;A.</li>
+      <li><strong>Alternates, Plates &amp; iOS/Web Sync:</strong> Smart VFR/IFR alternates, airport diagrams/plates, offline brief pack, and one-tap sync to FlightScore iOS.</li>
+    </ul>
+  </div>
+
   <div class="fs-card">
     <div class="fs-section-head">
       <button type="button" class="fs-link-btn" on:click={() => (showMinimums = !showMinimums)}>
@@ -6694,5 +6710,26 @@
     border-radius: 8px;
     background: var(--fs-sunk);
     border: 1px solid var(--fs-border);
+  }
+  .fs-value-card {
+    border-color: rgba(155, 189, 236, 0.35);
+    background: linear-gradient(180deg, rgba(155, 189, 236, 0.08), var(--fs-card));
+  }
+  .fs-value-title {
+    font-size: 13px;
+    color: var(--fs-ink);
+  }
+  .fs-value-list {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--fs-ink2);
+  }
+  .fs-value-list strong {
+    color: var(--fs-ink);
   }
 </style>

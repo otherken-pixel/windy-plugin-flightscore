@@ -28,4 +28,9 @@ jobs:
       - name: Package and upload to Windy
         env:
           WINDY_API_KEY: ${{ secrets.WINDY_API_KEY }}
-        run: bash scripts/publish.sh
+        run: |
+          if [ -z "${WINDY_API_KEY:-}" ]; then
+            echo "WINDY_API_KEY not configured on public mirror — skipping CDN upload (published from FlightScore monorepo)."
+            exit 0
+          fi
+          bash scripts/publish.sh

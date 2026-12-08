@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCandidateWindAlts,
   buildCorridorWindGrid,
+  defaultWindSearchWidth,
   solveWindOptimalRoute,
   type CorridorWindSample,
 } from '../windRouteOptimizer';
@@ -12,7 +13,7 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
   const etdMs = Date.parse('2026-12-08T15:00:00Z');
 
   it('reports Direct is already optimal under uniform winds', () => {
-    const grid = buildCorridorWindGrid({ dep, dest, etdEpochMs: etdMs, tasKt: 150 });
+    const grid = buildCorridorWindGrid({ dep, dest, etdEpochMs: etdMs, tasKt: 150, searchWidth: 'standard' });
     expect(grid.slices.length).toBe(4);
     expect(grid.allNodes.length).toBe(20);
 
@@ -20,9 +21,11 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
     for (const n of grid.allNodes) {
       samples[n.id] = {
         windByAltFt: {
+          4500: { windDirDeg: 180, windSpeedKt: 15 },
           6500: { windDirDeg: 180, windSpeedKt: 15 },
           8500: { windDirDeg: 180, windSpeedKt: 15 },
           10500: { windDirDeg: 180, windSpeedKt: 15 },
+          12500: { windDirDeg: 180, windSpeedKt: 15 },
         },
       };
     }
@@ -36,6 +39,7 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
       tasKt: 150,
       gph: 15,
       modelLabel: 'ECMWF',
+      searchWidth: 'standard',
       slices: grid.slices,
       samplesByNodeId: samples,
     });
@@ -47,49 +51,64 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
     expect(res.bestAtCruiseAlt?.turnPoints).toEqual([]);
   });
 
-  it('bends laterally to capture a strong tailwind corridor and saves meaningful time & fuel', () => {
-    const grid = buildCorridorWindGrid({ dep, dest, etdEpochMs: etdMs, tasKt: 150 });
-    const samples: Record<string, CorridorWindSample> = {};
+  it('escapes a 105 kt jet-stream core on KCHO -> MMCN (1,700 NM @ FL300) in jet-stream mode and finds lower-alt direct option', () => {
+    const kcho = { icao: 'KCHO', lat: 38.1386, lon: -78.4529 };
+    const mmcn = { icao: 'MMCN', lat: 27.3926, lon: -109.8331 };
+    const grid = buildCorridorWindGrid({
+      dep: kcho,
+      dest: mmcn,
+      etdEpochMs: etdMs,
+      tasKt: 250,
+      searchWidth: 'jet-stream',
+    });
 
-    // Centerline & west have a 35 kt headwind (from 000°), while east offset (+offsetNm) has a 45 kt tailwind (from 180°)
+    expect(grid.maxOffsetNm).toBeGreaterThanOrEqual(450);
+    expect(grid.slices.length).toBe(6);
+    expect(grid.slices[0].length).toBe(7);
+
+    // Westbound track (~257°T): jet stream core (105 kt from 257°) spans -250 NM to +250 NM at FL300;
+    // far north (+offsetNm >= 300 NM) drops to 20 kt headwind; FL180 direct drops to 35 kt headwind.
+    const samples: Record<string, CorridorWindSample> = {};
     for (const n of grid.allNodes) {
-      const wind =
-        n.offsetNm > 0
-          ? { windDirDeg: 180, windSpeedKt: 45 }
-          : { windDirDeg: 0, windSpeedKt: 35 };
+      const inJetCore = n.offsetNm < 280;
       samples[n.id] = {
         windByAltFt: {
-          6500: wind,
-          8500: wind,
-          10500: n.offsetNm > 0 ? { windDirDeg: 180, windSpeedKt: 65 } : { windDirDeg: 0, windSpeedKt: 35 },
+          18000: { windDirDeg: 257, windSpeedKt: 35 },
+          22000: { windDirDeg: 257, windSpeedKt: 55 },
+          26000: { windDirDeg: 257, windSpeedKt: 80 },
+          28000: { windDirDeg: 257, windSpeedKt: inJetCore ? 95 : 25 },
+          30000: { windDirDeg: 257, windSpeedKt: inJetCore ? 105 : 20 },
         },
       };
     }
 
     const res = solveWindOptimalRoute({
-      dep,
-      dest,
+      dep: kcho,
+      dest: mmcn,
       etdEpochMs: etdMs,
-      cruiseAltFt: 8500,
-      flightRules: 'VFR',
-      tasKt: 150,
-      gph: 15,
+      cruiseAltFt: 30000,
+      flightRules: 'IFR',
+      tasKt: 250,
+      gph: 55,
       modelLabel: 'ECMWF',
+      searchWidth: 'jet-stream',
+      maxOffsetNm: grid.maxOffsetNm,
       slices: grid.slices,
       samplesByNodeId: samples,
     });
 
     expect(res.status).toBe('ok');
     expect(res.bestAtCruiseAlt?.isDirectOptimal).toBe(false);
-    expect(res.bestAtCruiseAlt!.timeSavedMin).toBeGreaterThan(20);
-    expect(res.bestAtCruiseAlt!.fuelSavedGal).toBeGreaterThan(5);
-    expect(res.bestAtCruiseAlt!.turnPoints.length).toBeGreaterThanOrEqual(1);
-    expect(res.bestAtCruiseAlt!.turnPoints.length).toBeLessThanOrEqual(3);
+    // Escaping the 105 kt jet core north saves > 90 minutes at FL300
+    expect(res.bestAtCruiseAlt!.timeSavedMin).toBeGreaterThan(90);
+    expect(res.bestAtCruiseAlt!.turnPoints.length).toBeGreaterThanOrEqual(2);
+    expect(res.bestAtCruiseAlt!.turnPoints.length).toBeLessThanOrEqual(5);
     expect(res.bestAtCruiseAlt!.turnPoints.every((tp) => tp.offsetNm > 0)).toBe(true);
 
-    // Best overall finds 10,500 ft + eastern track saves even more time
-    expect(res.bestOverall!.altFt).toBe(10500);
-    expect(res.bestOverall!.eteMin).toBeLessThan(res.bestAtCruiseAlt!.eteMin);
+    // Best Altitude (Direct) drops under the jet stream to FL180 without adding miles
+    expect(res.bestAltitudeDirect!.altFt).toBe(18000);
+    expect(res.bestAltitudeDirect!.extraDistNm).toBe(0);
+    expect(res.bestAltitudeDirect!.timeSavedMin).toBeGreaterThan(100);
   });
 
   it('rejects routes under 80 NM and fails closed when < 70% of grid nodes have wind', () => {
@@ -109,7 +128,6 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
 
     const grid = buildCorridorWindGrid({ dep, dest, etdEpochMs: etdMs, tasKt: 150 });
     const partialSamples: Record<string, CorridorWindSample> = {};
-    // Only 5 of 20 nodes (25%) valid -> must fail closed as incomplete
     for (let i = 0; i < 5; i++) {
       partialSamples[grid.allNodes[i].id] = {
         windByAltFt: { 8500: { windDirDeg: 180, windSpeedKt: 20 } },
@@ -132,9 +150,11 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
     expect(incRes.coveragePct).toBe(25);
   });
 
-  it('builds legal candidate FAA altitudes within VFR/IFR bounds', () => {
-    expect(buildCandidateWindAlts(8500, 'VFR')).toEqual([6500, 8500, 10500]);
-    expect(buildCandidateWindAlts(3500, 'VFR')).toEqual([3500, 5500]);
-    expect(buildCandidateWindAlts(31000, 'IFR')).toEqual([29000, 31000]);
+  it('builds wider legal FAA altitude ladders and picks sensible default search width', () => {
+    expect(buildCandidateWindAlts(30000, 'IFR')).toEqual([18000, 22000, 26000, 28000, 30000]);
+    expect(buildCandidateWindAlts(8500, 'VFR')).toEqual([4500, 6500, 8500, 10500, 12500]);
+    expect(defaultWindSearchWidth(1700, 30000)).toBe('jet-stream');
+    expect(defaultWindSearchWidth(500, 8500)).toBe('wide');
+    expect(defaultWindSearchWidth(200, 6500)).toBe('standard');
   });
 });

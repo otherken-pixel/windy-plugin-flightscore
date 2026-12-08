@@ -132,11 +132,14 @@
   import {
     buildCandidateWindAlts,
     buildCorridorWindGrid,
+    defaultWindSearchWidth,
     MIN_WIND_ROUTE_NM,
     solveWindOptimalRoute,
     type CorridorWindSample,
     type WindRouteCandidate,
     type WindRouteOptimizationResult,
+    type WindSearchWidth,
+    type WindSnapMode,
   } from './lib/windRouteOptimizer';
   import { PlaybackController } from './lib/playbackController';
   import {
@@ -386,13 +389,20 @@
   let livePreviewMarker: WindyLeafletLayer | null = null;
   let liveAheadLine: WindyLeafletLayer | null = null;
 
-  // Wind-Optimal Lateral + Vertical Route Optimizer (Phase 1 + Phase 2 Snap-to-Fixes)
+  // Wind-Optimal Lateral + Vertical Route Optimizer (Phase 1 + Phase 2 Snap-to-Fixes/Airports)
   let windOptLoading = false;
   let windOptSnapping = false;
   let windOptError: string | null = null;
   let windOptResult: WindRouteOptimizationResult | null = null;
-  let windOptSelectedMode: 'cruise' | 'overall' = 'cruise';
+  let windOptSearchWidth: WindSearchWidth = 'standard';
+  let windOptWidthTouched = false;
+  let windOptSnapMode: WindSnapMode = 'fixes';
+  let windOptSelectedMode: 'cruise' | 'alt-direct' | 'overall' = 'cruise';
   let windOptLayers: WindyLeafletLayer[] = [];
+
+  $: if (!windOptWidthTouched && totalDistNm > 0) {
+    windOptSearchWidth = defaultWindSearchWidth(totalDistNm, cruiseAltFt);
+  }
   let showHazardsOnMap = true;
   let forceLiveHazardsOnFuture = false;
   let showAlternatesOnMap = false;
@@ -758,11 +768,41 @@
     windOptLayers = [];
   }
 
+  function getActiveWindOptCandidate(
+    res: WindRouteOptimizationResult | null,
+    mode: 'cruise' | 'alt-direct' | 'overall',
+  ): WindRouteCandidate | null {
+    if (!res) return null;
+    if (mode === 'overall' && res.bestOverall) return res.bestOverall;
+    if (mode === 'alt-direct' && res.bestAltitudeDirect) return res.bestAltitudeDirect;
+    return res.bestAtCruiseAlt;
+  }
+
+  function formatEteHm(eteMin: number): string {
+    const m = Math.max(0, Math.round(eteMin));
+    return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`;
+  }
+
+  function formatWindComponentLabel(kt: number): string {
+    const v = Math.round(kt);
+    if (v > 0) return `+${v} kt tail`;
+    if (v < 0) return `${Math.abs(v)} kt head`;
+    return '0 kt';
+  }
+
   function renderWindOptOverlay(cand: WindRouteCandidate | null): void {
     clearWindOptOverlay();
     if (!cand || cand.isDirectOptimal || cand.trackCoords.length < 2 || !window.L) return;
     const L = window.L;
-    const pts: [number, number][] = cand.trackCoords.map((p) => [p.lat, p.lon]);
+    const depPt = cand.trackCoords[0];
+    const destPt = cand.trackCoords[cand.trackCoords.length - 1];
+    const pts: [number, number][] = [
+      [depPt.lat, depPt.lon],
+      ...cand.turnPoints.map((tp): [number, number] =>
+        tp.snappedFix ? [tp.snappedFix.lat, tp.snappedFix.lon] : [tp.lat, tp.lon],
+      ),
+      [destPt.lat, destPt.lon],
+    ];
     if (typeof L.polyline === 'function') {
       const line = L.polyline(pts, {
         color: '#34d399',
@@ -780,15 +820,105 @@
         const lbl = tp.snappedFix ? tp.snappedFix.ident : tp.label;
         const icon = L.divIcon({
           className: 'fs-wind-opt-pin',
-          html: `<div style="background:#064e3b;color:#6ee7b7;border:1.5px solid #34d399;border-radius:999px;padding:1px 6px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);">⚡ ${lbl}</div>`,
-          iconSize: [68, 20],
-          iconAnchor: [34, 10],
+          html: `<div style="display:flex;justify-content:center;width:156px;pointer-events:none;"><div style="background:#064e3b;color:#6ee7b7;border:1.5px solid #34d399;border-radius:999px;padding:1px 7px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);">⚡ ${lbl}</div></div>`,
+          iconSize: [156, 22],
+          iconAnchor: [78, 11],
         });
         const m = L.marker([lat, lon], { icon, zIndexOffset: 2100 });
         m.addTo(map);
         windOptLayers.push(m);
       }
     }
+  }
+
+  async function snapWindTurnPoints(
+    solved: WindRouteOptimizationResult,
+    mode: WindSnapMode,
+  ): Promise<void> {
+    const toSnap = [
+      ...(solved.bestAtCruiseAlt?.turnPoints ?? []),
+      ...(solved.bestOverall && solved.bestOverall !== solved.bestAtCruiseAlt
+        ? solved.bestOverall.turnPoints
+        : []),
+    ];
+    if (toSnap.length === 0) return;
+
+    if (mode === 'coords') {
+      for (const tp of toSnap) {
+        tp.snappedFix = null;
+      }
+      return;
+    }
+
+    windOptSnapping = true;
+    try {
+      await Promise.all(
+        toSnap.map(async (tp) => {
+          tp.snappedFix = null;
+          if (mode === 'fixes') {
+            const hit = await findNearestNavFix(tp.lat, tp.lon, 25).catch(() => null);
+            if (hit) {
+              tp.snappedFix = {
+                ident: hit.ident,
+                name: hit.name,
+                subtype: hit.subtype,
+                pointType: 'fix',
+                lat: hit.lat,
+                lon: hit.lon,
+                distanceNm: hit.distanceNm ?? 0,
+                source: hit.source,
+              };
+              return;
+            }
+            // International / outside FAA fix coverage fallback: snap to nearest airport
+            const fallbackAirports = await findNearestAirports(tp.lat, tp.lon, 30).catch(() => []);
+            const nearestApt = fallbackAirports[0];
+            if (nearestApt) {
+              tp.snappedFix = {
+                ident: nearestApt.icao,
+                name: nearestApt.name,
+                subtype: 'AIRPORT',
+                pointType: 'airport',
+                lat: nearestApt.lat,
+                lon: nearestApt.lon,
+                distanceNm: nearestApt.distanceNm ?? 0,
+                source: 'FlightScore Airport DB',
+              };
+            }
+          } else if (mode === 'airports') {
+            const airports = await findNearestAirports(tp.lat, tp.lon, 35).catch(() => []);
+            const nearestApt = airports[0];
+            if (nearestApt) {
+              tp.snappedFix = {
+                ident: nearestApt.icao,
+                name: nearestApt.name,
+                subtype: 'AIRPORT',
+                pointType: 'airport',
+                lat: nearestApt.lat,
+                lon: nearestApt.lon,
+                distanceNm: nearestApt.distanceNm ?? 0,
+                source: 'FlightScore Airport DB',
+              };
+            }
+          }
+        }),
+      );
+    } finally {
+      windOptSnapping = false;
+    }
+  }
+
+  function handleSelectWindWidth(width: WindSearchWidth): void {
+    windOptSearchWidth = width;
+    windOptWidthTouched = true;
+  }
+
+  async function handleSelectWindSnapMode(mode: WindSnapMode): Promise<void> {
+    windOptSnapMode = mode;
+    if (!windOptResult || windOptResult.status !== 'ok') return;
+    await snapWindTurnPoints(windOptResult, mode);
+    windOptResult = { ...windOptResult };
+    renderWindOptOverlay(getActiveWindOptCandidate(windOptResult, windOptSelectedMode));
   }
 
   async function handleFindFastestWindRoute(): Promise<void> {
@@ -808,7 +938,13 @@
       const product = resolvePointForecastModel(windyProduct);
       const modelLabel = formatWindyModelLabel(product);
       const candidateAlts = buildCandidateWindAlts(cruiseAltFt, flightRules);
-      const grid = buildCorridorWindGrid({ dep: depPt, dest: destPt, etdEpochMs: etdMs, tasKt });
+      const grid = buildCorridorWindGrid({
+        dep: depPt,
+        dest: destPt,
+        etdEpochMs: etdMs,
+        tasKt,
+        searchWidth: windOptSearchWidth,
+      });
       if (grid.directDistNm < MIN_WIND_ROUTE_NM) {
         windOptResult = solveWindOptimalRoute({
           dep: depPt,
@@ -819,6 +955,8 @@
           tasKt,
           gph,
           modelLabel,
+          searchWidth: grid.searchWidth,
+          maxOffsetNm: grid.maxOffsetNm,
           slices: [],
           samplesByNodeId: {},
           candidateAltsFt: candidateAlts,
@@ -827,7 +965,7 @@
       }
 
       const samplesByNodeId: Record<string, CorridorWindSample> = {};
-      const BATCH_SIZE = 5;
+      const BATCH_SIZE = 6;
       for (let i = 0; i < grid.allNodes.length; i += BATCH_SIZE) {
         const batch = grid.allNodes.slice(i, i + BATCH_SIZE);
         await Promise.all(
@@ -860,51 +998,40 @@
         tasKt,
         gph,
         modelLabel,
+        searchWidth: grid.searchWidth,
+        maxOffsetNm: grid.maxOffsetNm,
         slices: grid.slices,
         samplesByNodeId,
         candidateAltsFt: candidateAlts,
       });
 
       windOptResult = solved;
-      const preferOverall = Boolean(
-        solved.bestOverall &&
-          solved.bestAtCruiseAlt &&
-          solved.bestOverall.altFt !== solved.bestAtCruiseAlt.altFt &&
-          solved.bestOverall.timeSavedMin > solved.bestAtCruiseAlt.timeSavedMin,
-      );
-      windOptSelectedMode = preferOverall ? 'overall' : 'cruise';
-      const activeCand = preferOverall ? solved.bestOverall : solved.bestAtCruiseAlt;
-      renderWindOptOverlay(activeCand);
+      const cruiseSaved = solved.bestAtCruiseAlt?.timeSavedMin ?? 0;
+      const altDirectSaved = solved.bestAltitudeDirect?.timeSavedMin ?? 0;
+      const overallSaved = solved.bestOverall?.timeSavedMin ?? 0;
 
-      // Phase 2: automatically snap turning points to nearby FAA/AWC named fixes or VORs
-      const toSnap = [
-        ...(solved.bestAtCruiseAlt?.turnPoints ?? []),
-        ...(solved.bestOverall && solved.bestOverall !== solved.bestAtCruiseAlt
-          ? solved.bestOverall.turnPoints
-          : []),
-      ];
-      if (toSnap.length > 0) {
-        windOptSnapping = true;
-        await Promise.all(
-          toSnap.map(async (tp) => {
-            const hit = await findNearestNavFix(tp.lat, tp.lon, 25);
-            if (hit) {
-              tp.snappedFix = {
-                ident: hit.ident,
-                name: hit.name,
-                subtype: hit.subtype,
-                lat: hit.lat,
-                lon: hit.lon,
-                distanceNm: hit.distanceNm ?? 0,
-                source: hit.source,
-              };
-            }
-          }),
-        );
-        windOptSnapping = false;
-        windOptResult = { ...solved };
-        renderWindOptOverlay(preferOverall ? solved.bestOverall : solved.bestAtCruiseAlt);
+      if (
+        solved.bestOverall &&
+        solved.bestAtCruiseAlt &&
+        solved.bestOverall.altFt !== solved.bestAtCruiseAlt.altFt &&
+        overallSaved > Math.max(cruiseSaved, altDirectSaved)
+      ) {
+        windOptSelectedMode = 'overall';
+      } else if (
+        solved.bestAltitudeDirect &&
+        solved.bestAltitudeDirect.altFt !== solved.direct.altFt &&
+        altDirectSaved > cruiseSaved &&
+        altDirectSaved >= 2
+      ) {
+        windOptSelectedMode = 'alt-direct';
+      } else {
+        windOptSelectedMode = 'cruise';
       }
+      renderWindOptOverlay(getActiveWindOptCandidate(solved, windOptSelectedMode));
+
+      await snapWindTurnPoints(solved, windOptSnapMode);
+      windOptResult = { ...solved };
+      renderWindOptOverlay(getActiveWindOptCandidate(solved, windOptSelectedMode));
     } catch (err) {
       windOptError = err instanceof Error ? err.message : 'Wind route optimization failed.';
     } finally {
@@ -913,11 +1040,10 @@
     }
   }
 
-  function handleSelectWindOptMode(mode: 'cruise' | 'overall'): void {
+  function handleSelectWindOptMode(mode: 'cruise' | 'alt-direct' | 'overall'): void {
     windOptSelectedMode = mode;
     if (!windOptResult) return;
-    const cand = mode === 'overall' ? windOptResult.bestOverall : windOptResult.bestAtCruiseAlt;
-    renderWindOptOverlay(cand);
+    renderWindOptOverlay(getActiveWindOptCandidate(windOptResult, mode));
   }
 
   function handleApplyWindOptimalRoute(cand: WindRouteCandidate | null): void {
@@ -933,7 +1059,7 @@
               lat: tp.snappedFix.lat,
               lon: tp.snappedFix.lon,
               afterIcaoIndex: 0,
-              pointType: 'fix',
+              pointType: tp.snappedFix.pointType,
               label: tp.snappedFix.name,
               provenance: tp.snappedFix.source,
             }
@@ -5373,57 +5499,141 @@
         </div>
       </div>
 
+      <div class="fs-row fs-wrap" style="margin-top:6px;gap:4px;">
+        <span class="fs-note" style="margin:0 4px 0 0;">Corridor:</span>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSearchWidth === 'standard'}
+          disabled={windOptLoading}
+          on:click={() => handleSelectWindWidth('standard')}
+        >
+          Standard
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSearchWidth === 'wide'}
+          disabled={windOptLoading}
+          on:click={() => handleSelectWindWidth('wide')}
+        >
+          Wide
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSearchWidth === 'jet-stream'}
+          disabled={windOptLoading}
+          on:click={() => handleSelectWindWidth('jet-stream')}
+        >
+          Jet Stream
+        </button>
+      </div>
+
+      <div class="fs-row fs-wrap" style="margin-top:4px;gap:4px;">
+        <span class="fs-note" style="margin:0 4px 0 0;">Snap turns:</span>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSnapMode === 'fixes'}
+          disabled={windOptLoading || windOptSnapping}
+          on:click={() => void handleSelectWindSnapMode('fixes')}
+        >
+          Fixes/VORs
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSnapMode === 'airports'}
+          disabled={windOptLoading || windOptSnapping}
+          on:click={() => void handleSelectWindSnapMode('airports')}
+        >
+          Airports
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={windOptSnapMode === 'coords'}
+          disabled={windOptLoading || windOptSnapping}
+          on:click={() => void handleSelectWindSnapMode('coords')}
+        >
+          Coords
+        </button>
+      </div>
+
       {#if windOptError}
         <p class="fs-note fs-warn" role="alert">{windOptError}</p>
       {:else if windOptResult}
         {#if windOptResult.status === 'too-short' || windOptResult.status === 'incomplete'}
           <p class="fs-note fs-warn">{windOptResult.reason}</p>
         {:else if windOptResult.bestAtCruiseAlt}
-          {@const activeCand =
-            windOptSelectedMode === 'overall' && windOptResult.bestOverall
-              ? windOptResult.bestOverall
-              : windOptResult.bestAtCruiseAlt}
+          {@const activeCand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode)}
+          {@const hasAltDirect = Boolean(
+            windOptResult.bestAltitudeDirect &&
+              windOptResult.bestAltitudeDirect.altFt !== windOptResult.direct.altFt &&
+              windOptResult.bestAltitudeDirect.timeSavedMin >= 2,
+          )}
+          {@const hasBetterOverall = Boolean(
+            windOptResult.bestOverall &&
+              windOptResult.bestOverall.altFt !== windOptResult.bestAtCruiseAlt.altFt &&
+              windOptResult.bestOverall.timeSavedMin > windOptResult.bestAtCruiseAlt.timeSavedMin,
+          )}
           <div class="fs-wp-drawer">
             <p class="fs-mono fs-note">
               <strong>Direct ({formatFlightLevelOrFt(windOptResult.direct.altFt)}):</strong>
-              {windOptResult.direct.distNm} NM · {Math.floor(windOptResult.direct.eteMin / 60)}h{String(windOptResult.direct.eteMin % 60).padStart(2, '0')}m · {windOptResult.direct.fuelGal}g ({windOptResult.direct.avgTailwindKt >= 0 ? `+${windOptResult.direct.avgTailwindKt}` : windOptResult.direct.avgTailwindKt}kt)
+              {windOptResult.direct.distNm} NM · {formatEteHm(windOptResult.direct.eteMin)} · {windOptResult.direct.fuelGal}g ({formatWindComponentLabel(windOptResult.direct.avgTailwindKt)})
             </p>
-            {#if windOptResult.bestOverall && windOptResult.bestOverall.altFt !== windOptResult.bestAtCruiseAlt.altFt}
-              <div class="fs-row fs-wrap">
+            {#if hasAltDirect || hasBetterOverall}
+              <div class="fs-row fs-wrap" style="gap:4px;">
                 <button
                   type="button"
                   class="fs-chip"
                   class:fs-chip--active={windOptSelectedMode === 'cruise'}
                   on:click={() => handleSelectWindOptMode('cruise')}
                 >
-                  At {formatFlightLevelOrFt(windOptResult.bestAtCruiseAlt.altFt)}
+                  Lateral @ {formatFlightLevelOrFt(windOptResult.bestAtCruiseAlt.altFt)}
+                  {#if windOptResult.bestAtCruiseAlt.timeSavedMin >= 2}
+                    (-{windOptResult.bestAtCruiseAlt.timeSavedMin}m)
+                  {/if}
                 </button>
-                <button
-                  type="button"
-                  class="fs-chip"
-                  class:fs-chip--active={windOptSelectedMode === 'overall'}
-                  on:click={() => handleSelectWindOptMode('overall')}
-                >
-                  Best Overall: {formatFlightLevelOrFt(windOptResult.bestOverall.altFt)} (Saves {windOptResult.bestOverall.timeSavedMin}m)
-                </button>
+                {#if hasAltDirect && windOptResult.bestAltitudeDirect}
+                  <button
+                    type="button"
+                    class="fs-chip"
+                    class:fs-chip--active={windOptSelectedMode === 'alt-direct'}
+                    on:click={() => handleSelectWindOptMode('alt-direct')}
+                  >
+                    Direct @ {formatFlightLevelOrFt(windOptResult.bestAltitudeDirect.altFt)} (-{windOptResult.bestAltitudeDirect.timeSavedMin}m)
+                  </button>
+                {/if}
+                {#if hasBetterOverall && windOptResult.bestOverall}
+                  <button
+                    type="button"
+                    class="fs-chip"
+                    class:fs-chip--active={windOptSelectedMode === 'overall'}
+                    on:click={() => handleSelectWindOptMode('overall')}
+                  >
+                    Best Overall: {formatFlightLevelOrFt(windOptResult.bestOverall.altFt)} (-{windOptResult.bestOverall.timeSavedMin}m)
+                  </button>
+                {/if}
               </div>
             {/if}
 
-            {#if activeCand.isDirectOptimal && activeCand.altFt === windOptResult.direct.altFt}
+            {#if activeCand && activeCand.isDirectOptimal && activeCand.altFt === windOptResult.direct.altFt}
               <p class="fs-note">
-                <strong>Direct is already optimal</strong> for wind at {formatFlightLevelOrFt(activeCand.altFt)} (no lateral track saves ≥2 min; {windOptResult.modelLabel}, {windOptResult.coveragePct}% grid coverage).
+                <strong>Direct is already optimal</strong> for wind at {formatFlightLevelOrFt(activeCand.altFt)} (±{windOptResult.maxOffsetNm} NM corridor, {windOptResult.modelLabel}, {windOptResult.coveragePct}% grid coverage).
               </p>
-            {:else}
+            {:else if activeCand}
               <p class="fs-mono fs-note fs-tw">
-                <strong>Wind-Optimal ({formatFlightLevelOrFt(activeCand.altFt)}):</strong>
+                <strong>{windOptSelectedMode === 'alt-direct' ? 'Best Altitude (Direct)' : 'Wind-Optimal'} ({formatFlightLevelOrFt(activeCand.altFt)}):</strong>
                 {activeCand.distNm} NM ({activeCand.extraDistNm > 0 ? `+${activeCand.extraDistNm} NM` : 'direct'}) ·
-                {Math.floor(activeCand.eteMin / 60)}h{String(activeCand.eteMin % 60).padStart(2, '0')}m
-                (Saves {activeCand.timeSavedMin}m · -{activeCand.fuelSavedGal}g · {activeCand.avgTailwindKt >= 0 ? `+${activeCand.avgTailwindKt}` : activeCand.avgTailwindKt}kt)
+                {formatEteHm(activeCand.eteMin)}
+                (Saves {activeCand.timeSavedMin}m · -{activeCand.fuelSavedGal}g · {formatWindComponentLabel(activeCand.avgTailwindKt)})
               </p>
               {#if activeCand.turnPoints.length > 0}
                 <p class="fs-mono fs-note">
                   Route: {depInput.trim().toUpperCase()} → {activeCand.turnPoints.map((tp) => (tp.snappedFix ? tp.snappedFix.ident : tp.label)).join(' → ')} → {destInput.trim().toUpperCase()}
-                  {#if windOptSnapping} (snapping to fixes…){/if}
+                  {#if windOptSnapping} (snapping…){/if}
                 </p>
               {/if}
               <div class="fs-row fs-wrap">
@@ -5436,12 +5646,14 @@
                 </button>
               </div>
             {/if}
-            <p class="fs-note">{windOptResult.scopeDisclaimer}</p>
+            <p class="fs-note">
+              Corridor ±{windOptResult.maxOffsetNm} NM · {windOptResult.modelLabel} · {windOptResult.coveragePct}% coverage. {windOptResult.scopeDisclaimer}
+            </p>
           </div>
         {/if}
       {:else}
         <p class="fs-note">
-          Checks lateral wind tracks left/right of course (±2,000 ft legal FAA altitudes) and snaps turns to nearby fixes/VORs. Explicit click only.
+          Searches lateral wind tracks ({windOptSearchWidth === 'jet-stream' ? 'up to ±550 NM around jet cores' : windOptSearchWidth === 'wide' ? 'up to ±350 NM' : 'up to ±150 NM'}) plus legal FAA altitudes, and snaps turns to {windOptSnapMode === 'airports' ? 'airports' : windOptSnapMode === 'coords' ? 'exact coordinates' : 'fixes/VORs (with airport fallback)'}. Explicit click only.
         </p>
       {/if}
     </div>

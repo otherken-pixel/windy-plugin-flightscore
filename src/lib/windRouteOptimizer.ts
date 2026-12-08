@@ -20,6 +20,7 @@
  */
 
 import { computeTailwindKt, computeTrueCourseDeg } from './altitudeOptimizer';
+import { computeFuelTripTiming, DEFAULT_FUEL_TURNAROUND_MIN } from './fuelStopPlanner';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
 
 export const MIN_WIND_ROUTE_NM = 80;
@@ -68,7 +69,16 @@ export interface WindRouteCandidate {
   eteMin: number;
   fuelGal: number;
   avgTailwindKt: number;
+  /** Number of enroute fuel stops required given `usableFuelGal` + legal reserve (0 when nonstop). */
+  requiredFuelStops: number;
+  /** Ground turnaround penalty (`requiredFuelStops * fuelStopTurnaroundMin`). */
+  groundTurnaroundMin: number;
+  /** Total door-to-door trip time (`eteMin + groundTurnaroundMin`). */
+  totalTripMin: number;
+  /** Flight-only time saved vs Direct at planned cruise altitude. */
   timeSavedMin: number;
+  /** Total door-to-door time saved vs Direct at planned cruise altitude (includes avoided stops). */
+  totalTimeSavedMin: number;
   fuelSavedGal: number;
   extraDistNm: number;
   isDirectOptimal: boolean;
@@ -90,6 +100,9 @@ export interface WindRouteOptimizationResult {
     eteMin: number;
     fuelGal: number;
     avgTailwindKt: number;
+    requiredFuelStops: number;
+    groundTurnaroundMin: number;
+    totalTripMin: number;
   };
   bestAtCruiseAlt: WindRouteCandidate | null;
   bestAltitudeDirect: WindRouteCandidate | null;
@@ -280,6 +293,10 @@ export function solveWindOptimalRoute(opts: {
   flightRules: 'VFR' | 'IFR';
   tasKt: number;
   gph: number;
+  /** Optional aircraft usable fuel (gal). When provided, options rank by total door-to-door time including fuel stops. */
+  usableFuelGal?: number;
+  /** Ground turnaround minutes per fuel stop (default 35 min). */
+  fuelStopTurnaroundMin?: number;
   modelLabel: string;
   searchWidth?: WindSearchWidth;
   maxOffsetNm?: number;
@@ -290,16 +307,30 @@ export function solveWindOptimalRoute(opts: {
   candidateAltsFt?: number[];
 }): WindRouteOptimizationResult {
   const { dep, dest, cruiseAltFt, flightRules, tasKt, gph, modelLabel, slices, samplesByNodeId } = opts;
+  const usableFuelGal = opts.usableFuelGal;
+  const turnaroundMin = opts.fuelStopTurnaroundMin ?? DEFAULT_FUEL_TURNAROUND_MIN;
   const searchWidth: WindSearchWidth = opts.searchWidth ?? 'standard';
   const directDistNm = Math.round(haversineNm(dep.lat, dep.lon, dest.lat, dest.lon) * 10) / 10;
   const maxOffsetNm =
     opts.maxOffsetNm ??
     (slices[0]?.length ? Math.max(...slices[0].map((n) => Math.abs(n.offsetNm))) : 0);
   const scopeDisclaimer =
-    'Optimizes for wind time only — does not clear SUAs, TFRs, terrain/MEA, or convective cells.';
+    'Optimizes for wind + fuel-stop time only — does not clear SUAs, TFRs, terrain/MEA, or convective cells.';
+
+  const timeWithFuel = (eteMin: number, fuelGal: number) =>
+    computeFuelTripTiming({
+      flightEteMin: eteMin,
+      tripFuelGal: fuelGal,
+      usableFuelGal,
+      gph,
+      flightRules,
+      turnaroundPerStopMin: turnaroundMin,
+    });
 
   if (directDistNm < MIN_WIND_ROUTE_NM || slices.length === 0) {
     const eteMin = Math.round((directDistNm / Math.max(55, tasKt)) * 60);
+    const fuelGal = Math.round(((eteMin / 60) * gph) * 10) / 10;
+    const timing = timeWithFuel(eteMin, fuelGal);
     return {
       status: 'too-short',
       reason: `Lateral wind routing requires at least ${MIN_WIND_ROUTE_NM} NM (current route is ${Math.round(directDistNm)} NM).`,
@@ -310,8 +341,11 @@ export function solveWindOptimalRoute(opts: {
         altFt: cruiseAltFt,
         distNm: Math.round(directDistNm),
         eteMin,
-        fuelGal: Math.round(((eteMin / 60) * gph) * 10) / 10,
+        fuelGal,
         avgTailwindKt: 0,
+        requiredFuelStops: timing.requiredFuelStops,
+        groundTurnaroundMin: timing.groundTurnaroundMin,
+        totalTripMin: timing.totalTripMin,
       },
       bestAtCruiseAlt: null,
       bestAltitudeDirect: null,
@@ -443,7 +477,14 @@ export function solveWindOptimalRoute(opts: {
     const optFuelGal = Math.round(((bestTotalMin / 60) * gph) * 10) / 10;
     const fuelSavedGal = Math.max(0, Math.round((directFuelGal - optFuelGal) * 10) / 10);
 
-    const turnPoints: WindOptimalTurnPoint[] = isDirectOptimal
+    const directTiming = timeWithFuel(directEteMin, directFuelGal);
+    const optTiming = timeWithFuel(optEteMin, optFuelGal);
+    const totalSavedAtAlt = Math.max(0, directTiming.totalTripMin - optTiming.totalTripMin);
+    // Reject lateral detour if it saves <2 min total door-to-door (e.g. if it adds an extra fuel stop!)
+    const isActuallyDirectOptimal =
+      isDirectOptimal || totalSavedAtAlt < MIN_SIGNIFICANT_SAVINGS_MIN;
+
+    const turnPoints: WindOptimalTurnPoint[] = isActuallyDirectOptimal
       ? []
       : selectedTurns.map((n) => ({
           lat: n.lat,
@@ -464,7 +505,11 @@ export function solveWindOptimalRoute(opts: {
       eteMin: directEteMin,
       fuelGal: directFuelGal,
       avgTailwindKt: directAvgTw,
+      requiredFuelStops: directTiming.requiredFuelStops,
+      groundTurnaroundMin: directTiming.groundTurnaroundMin,
+      totalTripMin: directTiming.totalTripMin,
       timeSavedMin: 0,
+      totalTimeSavedMin: 0,
       fuelSavedGal: 0,
       extraDistNm: 0,
       isDirectOptimal: true,
@@ -477,18 +522,26 @@ export function solveWindOptimalRoute(opts: {
 
     const candidate: WindRouteCandidate = {
       altFt,
-      distNm: isDirectOptimal ? Math.round(directDist) : Math.round(bestTotalDist),
-      eteMin: isDirectOptimal ? directEteMin : optEteMin,
-      fuelGal: isDirectOptimal ? directFuelGal : optFuelGal,
-      avgTailwindKt: isDirectOptimal
+      distNm: isActuallyDirectOptimal ? Math.round(directDist) : Math.round(bestTotalDist),
+      eteMin: isActuallyDirectOptimal ? directEteMin : optEteMin,
+      fuelGal: isActuallyDirectOptimal ? directFuelGal : optFuelGal,
+      avgTailwindKt: isActuallyDirectOptimal
         ? directAvgTw
         : bestTotalDist > 0
           ? Math.round(bestTotalWeightedTw / bestTotalDist)
           : 0,
-      timeSavedMin: isDirectOptimal ? 0 : timeSavedMin,
-      fuelSavedGal: isDirectOptimal ? 0 : fuelSavedGal,
-      extraDistNm: isDirectOptimal ? 0 : Math.max(0, Math.round(bestTotalDist - directDist)),
-      isDirectOptimal,
+      requiredFuelStops: isActuallyDirectOptimal
+        ? directTiming.requiredFuelStops
+        : optTiming.requiredFuelStops,
+      groundTurnaroundMin: isActuallyDirectOptimal
+        ? directTiming.groundTurnaroundMin
+        : optTiming.groundTurnaroundMin,
+      totalTripMin: isActuallyDirectOptimal ? directTiming.totalTripMin : optTiming.totalTripMin,
+      timeSavedMin: isActuallyDirectOptimal ? 0 : timeSavedMin,
+      totalTimeSavedMin: isActuallyDirectOptimal ? 0 : totalSavedAtAlt,
+      fuelSavedGal: isActuallyDirectOptimal ? 0 : fuelSavedGal,
+      extraDistNm: isActuallyDirectOptimal ? 0 : Math.max(0, Math.round(bestTotalDist - directDist)),
+      isDirectOptimal: isActuallyDirectOptimal,
       trackCoords,
       turnPoints,
     };
@@ -500,6 +553,9 @@ export function solveWindOptimalRoute(opts: {
         eteMin: directEteMin,
         fuelGal: directFuelGal,
         avgTailwindKt: directAvgTw,
+        requiredFuelStops: directTiming.requiredFuelStops,
+        groundTurnaroundMin: directTiming.groundTurnaroundMin,
+        totalTripMin: directTiming.totalTripMin,
       },
       directCandidate,
       candidate,
@@ -508,6 +564,8 @@ export function solveWindOptimalRoute(opts: {
 
   if (coverageRatio < MIN_GRID_COVERAGE_RATIO) {
     const fallbackEte = Math.round((directDistNm / Math.max(55, tasKt)) * 60);
+    const fallbackFuel = Math.round(((fallbackEte / 60) * gph) * 10) / 10;
+    const fallbackTiming = timeWithFuel(fallbackEte, fallbackFuel);
     return {
       status: 'incomplete',
       reason: `Upper wind data available for only ${validAtCruise}/${allNodes.length} corridor points (${coveragePct}%) — cannot reliably compare wind routes.`,
@@ -518,8 +576,11 @@ export function solveWindOptimalRoute(opts: {
         altFt: cruiseAltFt,
         distNm: Math.round(directDistNm),
         eteMin: fallbackEte,
-        fuelGal: Math.round(((fallbackEte / 60) * gph) * 10) / 10,
+        fuelGal: fallbackFuel,
         avgTailwindKt: 0,
+        requiredFuelStops: fallbackTiming.requiredFuelStops,
+        groundTurnaroundMin: fallbackTiming.groundTurnaroundMin,
+        totalTripMin: fallbackTiming.totalTripMin,
       },
       bestAtCruiseAlt: null,
       bestAltitudeDirect: null,
@@ -536,36 +597,53 @@ export function solveWindOptimalRoute(opts: {
   let bestAltitudeDirect: WindRouteCandidate = { ...cruiseSolved.directCandidate };
   let bestOverall: WindRouteCandidate = { ...cruiseSolved.candidate };
 
+  const isFasterTotal = (cand: WindRouteCandidate, current: WindRouteCandidate): boolean => {
+    if (cand.totalTripMin !== current.totalTripMin) {
+      return cand.totalTripMin < current.totalTripMin;
+    }
+    return cand.eteMin < current.eteMin;
+  };
+
   for (const altFt of candidateAltsFt) {
     if (altFt === cruiseAltFt) continue;
     const validAtAlt = allNodes.filter((n) => samplesByNodeId[n.id]?.windByAltFt[altFt] != null).length;
     if (validAtAlt / allNodes.length < MIN_GRID_COVERAGE_RATIO) continue;
     const solved = solveForAlt(altFt);
 
-    // Best Altitude (Direct) relative to Direct at planned cruiseAltFt
+    // Best Altitude (Direct) relative to Direct at planned cruiseAltFt — ranked by totalTripMin
     const directSaved = Math.max(0, cruiseSolved.directAtAlt.eteMin - solved.directAtAlt.eteMin);
+    const directTotalSaved = Math.max(
+      0,
+      cruiseSolved.directAtAlt.totalTripMin - solved.directAtAlt.totalTripMin,
+    );
     const directFuelSaved = Math.max(
       0,
       Math.round((cruiseSolved.directAtAlt.fuelGal - solved.directAtAlt.fuelGal) * 10) / 10,
     );
-    if (solved.directAtAlt.eteMin < bestAltitudeDirect.eteMin) {
+    if (isFasterTotal(solved.directCandidate, bestAltitudeDirect)) {
       bestAltitudeDirect = {
         ...solved.directCandidate,
         timeSavedMin: directSaved,
+        totalTimeSavedMin: directTotalSaved,
         fuelSavedGal: directFuelSaved,
       };
     }
 
-    // Best Overall (Lateral + Altitude) relative to Direct at planned cruiseAltFt
+    // Best Overall (Lateral + Altitude) relative to Direct at planned cruiseAltFt — ranked by totalTripMin
     const savedVsCruiseDirect = Math.max(0, cruiseSolved.directAtAlt.eteMin - solved.candidate.eteMin);
+    const totalSavedVsCruiseDirect = Math.max(
+      0,
+      cruiseSolved.directAtAlt.totalTripMin - solved.candidate.totalTripMin,
+    );
     const fuelSavedVsCruiseDirect = Math.max(
       0,
       Math.round((cruiseSolved.directAtAlt.fuelGal - solved.candidate.fuelGal) * 10) / 10,
     );
-    if (solved.candidate.eteMin < bestOverall.eteMin) {
+    if (isFasterTotal(solved.candidate, bestOverall)) {
       bestOverall = {
         ...solved.candidate,
         timeSavedMin: savedVsCruiseDirect,
+        totalTimeSavedMin: totalSavedVsCruiseDirect,
         fuelSavedGal: fuelSavedVsCruiseDirect,
       };
     }

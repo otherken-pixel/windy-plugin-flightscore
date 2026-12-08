@@ -141,6 +141,15 @@
     type WindSearchWidth,
     type WindSnapMode,
   } from './lib/windRouteOptimizer';
+  import {
+    buildFuelStopPlan,
+    computeRefuelTargetZones,
+    DEFAULT_FUEL_TURNAROUND_MIN,
+    rankFuelStopCandidates,
+    type FuelStopPlan,
+    type FuelStopPriority,
+    type PlannedFuelStop,
+  } from './lib/fuelStopPlanner';
   import { PlaybackController } from './lib/playbackController';
   import {
     compareModelSnapshots,
@@ -174,6 +183,7 @@
   import {
     assembleRouteCoords,
     computeCorridorBbox,
+    haversineNm,
     summarizeRouteLegs,
     type AssembledRouteResult,
     type RouteCoordPoint,
@@ -389,14 +399,18 @@
   let livePreviewMarker: WindyLeafletLayer | null = null;
   let liveAheadLine: WindyLeafletLayer | null = null;
 
-  // Wind-Optimal Lateral + Vertical Route Optimizer (Phase 1 + Phase 2 Snap-to-Fixes/Airports)
+  // Wind-Optimal Lateral + Vertical Route Optimizer (with Auto Fuel-Stop & Min Total Time)
   let windOptLoading = false;
   let windOptSnapping = false;
+  let windOptFuelPlanning = false;
   let windOptError: string | null = null;
   let windOptResult: WindRouteOptimizationResult | null = null;
+  let windOptFuelPlan: FuelStopPlan | null = null;
   let windOptSearchWidth: WindSearchWidth = 'standard';
   let windOptWidthTouched = false;
   let windOptSnapMode: WindSnapMode = 'fixes';
+  let windOptTurnaroundMin = DEFAULT_FUEL_TURNAROUND_MIN;
+  let windOptFuelPriority: FuelStopPriority = 'fastest';
   let windOptSelectedMode: 'cruise' | 'alt-direct' | 'overall' = 'cruise';
   let windOptLayers: WindyLeafletLayer[] = [];
 
@@ -790,45 +804,227 @@
     return '0 kt';
   }
 
-  function renderWindOptOverlay(cand: WindRouteCandidate | null): void {
+  function renderWindOptOverlay(
+    cand: WindRouteCandidate | null,
+    fuelPlan: FuelStopPlan | null = windOptFuelPlan,
+  ): void {
     clearWindOptOverlay();
-    if (!cand || cand.isDirectOptimal || cand.trackCoords.length < 2 || !window.L) return;
+    if (!cand || cand.trackCoords.length < 2 || !window.L) return;
     const L = window.L;
-    const depPt = cand.trackCoords[0];
-    const destPt = cand.trackCoords[cand.trackCoords.length - 1];
-    const pts: [number, number][] = [
-      [depPt.lat, depPt.lon],
-      ...cand.turnPoints.map((tp): [number, number] =>
-        tp.snappedFix ? [tp.snappedFix.lat, tp.snappedFix.lon] : [tp.lat, tp.lon],
-      ),
-      [destPt.lat, destPt.lon],
-    ];
-    if (typeof L.polyline === 'function') {
-      const line = L.polyline(pts, {
-        color: '#34d399',
-        weight: 3.5,
-        dashArray: '10, 6',
-        opacity: 0.95,
-      });
-      line.addTo(map);
-      windOptLayers.push(line);
-    }
-    if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
-      for (const tp of cand.turnPoints) {
-        const lat = tp.snappedFix ? tp.snappedFix.lat : tp.lat;
-        const lon = tp.snappedFix ? tp.snappedFix.lon : tp.lon;
-        const lbl = tp.snappedFix ? tp.snappedFix.ident : tp.label;
-        const icon = L.divIcon({
-          className: 'fs-wind-opt-pin',
-          html: `<div style="display:flex;justify-content:center;width:156px;pointer-events:none;"><div style="background:#064e3b;color:#6ee7b7;border:1.5px solid #34d399;border-radius:999px;padding:1px 7px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);">⚡ ${lbl}</div></div>`,
-          iconSize: [156, 22],
-          iconAnchor: [78, 11],
+    const chosenFuelStops = (fuelPlan?.stops ?? [])
+      .map((s) => s.selected)
+      .filter((s): s is PlannedFuelStop => s !== null);
+
+    if (!cand.isDirectOptimal) {
+      const depPt = cand.trackCoords[0];
+      const destPt = cand.trackCoords[cand.trackCoords.length - 1];
+      const pts: [number, number][] = [
+        [depPt.lat, depPt.lon],
+        ...cand.turnPoints.map((tp): [number, number] =>
+          tp.snappedFix ? [tp.snappedFix.lat, tp.snappedFix.lon] : [tp.lat, tp.lon],
+        ),
+        [destPt.lat, destPt.lon],
+      ];
+      if (typeof L.polyline === 'function') {
+        const line = L.polyline(pts, {
+          color: '#34d399',
+          weight: 3.5,
+          dashArray: '10, 6',
+          opacity: 0.95,
         });
-        const m = L.marker([lat, lon], { icon, zIndexOffset: 2100 });
+        line.addTo(map);
+        windOptLayers.push(line);
+      }
+      if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+        for (const tp of cand.turnPoints) {
+          const lat = tp.snappedFix ? tp.snappedFix.lat : tp.lat;
+          const lon = tp.snappedFix ? tp.snappedFix.lon : tp.lon;
+          const lbl = tp.snappedFix ? tp.snappedFix.ident : tp.label;
+          const icon = L.divIcon({
+            className: 'fs-wind-opt-pin',
+            html: `<div style="display:flex;justify-content:center;width:156px;pointer-events:none;"><div style="background:#064e3b;color:#6ee7b7;border:1.5px solid #34d399;border-radius:999px;padding:1px 7px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.45);">⚡ ${lbl}</div></div>`,
+            iconSize: [156, 22],
+            iconAnchor: [78, 11],
+          });
+          const m = L.marker([lat, lon], { icon, zIndexOffset: 2100 });
+          m.addTo(map);
+          windOptLayers.push(m);
+        }
+      }
+    }
+
+    if (chosenFuelStops.length > 0 && typeof L.divIcon === 'function' && typeof L.marker === 'function') {
+      for (const stop of chosenFuelStops) {
+        const priceTag = stop.priceDollars != null ? ` $${stop.priceDollars.toFixed(2)}` : '';
+        const icon = L.divIcon({
+          className: 'fs-wind-fuel-pin',
+          html: `<div style="display:flex;justify-content:center;width:168px;pointer-events:none;"><div style="background:#78350f;color:#fde68a;border:1.5px solid #f59e0b;border-radius:999px;padding:1px 7px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);">⛽ ${stop.icao}${priceTag}</div></div>`,
+          iconSize: [168, 22],
+          iconAnchor: [84, 11],
+        });
+        const m = L.marker([stop.lat, stop.lon], { icon, zIndexOffset: 2250 });
         m.addTo(map);
         windOptLayers.push(m);
       }
     }
+  }
+
+  async function planFuelStopsForCandidate(cand: WindRouteCandidate | null): Promise<void> {
+    if (!cand || cand.requiredFuelStops <= 0 || usableFuelGal <= 0) {
+      windOptFuelPlan = null;
+      renderWindOptOverlay(cand, null);
+      return;
+    }
+    const coords = currentRouteCoords();
+    if (coords.length < 2) {
+      windOptFuelPlan = null;
+      return;
+    }
+    const depPt = coords[0];
+    const destPt = coords[coords.length - 1];
+    const track: Array<{ lat: number; lon: number }> = [
+      { lat: depPt.lat, lon: depPt.lon },
+      ...cand.turnPoints.map((tp) =>
+        tp.snappedFix ? { lat: tp.snappedFix.lat, lon: tp.snappedFix.lon } : { lat: tp.lat, lon: tp.lon },
+      ),
+      { lat: destPt.lat, lon: destPt.lon },
+    ];
+    const zones = computeRefuelTargetZones(track, cand.requiredFuelStops);
+    if (zones.length === 0) {
+      windOptFuelPlan = null;
+      return;
+    }
+
+    windOptFuelPlanning = true;
+    try {
+      const airportsPerZone = await Promise.all(
+        zones.map((z) => findNearestAirports(z.lat, z.lon, 45).catch(() => [])),
+      );
+      const exclude = new Set([depPt.icao.toUpperCase(), destPt.icao.toUpperCase()]);
+      const allCandidateIcaos = new Set<string>();
+      for (const list of airportsPerZone) {
+        for (const apt of list) {
+          const code = apt.icao.trim().toUpperCase();
+          if (code && !exclude.has(code)) allCandidateIcaos.add(code);
+        }
+      }
+      const missingFuel = [...allCandidateIcaos].filter((code) => !(code in fuelByStation)).slice(0, 15);
+      if (missingFuel.length > 0) {
+        try {
+          const res = await fetchFuelPricesBatch(missingFuel);
+          if (res?.stations) {
+            fuelByStation = { ...fuelByStation, ...res.stations };
+          }
+        } catch {
+          /* graceful degradation — proceed without prices */
+        }
+      }
+
+      const usedStops = new Set<string>(exclude);
+      const stopSlots = zones.map((zone, idx) => {
+        const ranked = rankFuelStopCandidates({
+          target: zone,
+          airports: airportsPerZone[idx] ?? [],
+          fuelByStation,
+          fuelType,
+          tasKt,
+          priority: windOptFuelPriority,
+          excludeIcaos: usedStops,
+        });
+        const selected = ranked[0] ?? null;
+        if (selected) usedStops.add(selected.icao);
+        return {
+          stopIndex: idx,
+          target: zone,
+          selected,
+          alternatives: ranked,
+        };
+      });
+
+      const plan = buildFuelStopPlan({
+        dep: depPt,
+        dest: destPt,
+        baseFlightEteMin: cand.eteMin,
+        baseDistNm: cand.distNm,
+        baseFuelGal: cand.fuelGal,
+        usableFuelGal,
+        gph,
+        tasKt,
+        flightRules,
+        turnaroundPerStopMin: windOptTurnaroundMin,
+        fuelType,
+        priority: windOptFuelPriority,
+        stopSlots,
+      });
+      windOptFuelPlan = plan;
+      renderWindOptOverlay(cand, plan);
+    } finally {
+      windOptFuelPlanning = false;
+    }
+  }
+
+  function handlePickFuelStopAlternative(stopIndex: number, altStop: PlannedFuelStop): void {
+    if (!windOptFuelPlan || !windOptResult) return;
+    const cand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode);
+    const coords = currentRouteCoords();
+    if (!cand || coords.length < 2) return;
+    const nextSlots = windOptFuelPlan.stops.map((slot) =>
+      slot.stopIndex === stopIndex ? { ...slot, selected: altStop } : slot,
+    );
+    const nextPlan = buildFuelStopPlan({
+      dep: coords[0],
+      dest: coords[coords.length - 1],
+      baseFlightEteMin: cand.eteMin,
+      baseDistNm: cand.distNm,
+      baseFuelGal: cand.fuelGal,
+      usableFuelGal,
+      gph,
+      tasKt,
+      flightRules,
+      turnaroundPerStopMin: windOptTurnaroundMin,
+      fuelType,
+      priority: windOptFuelPriority,
+      stopSlots: nextSlots,
+    });
+    windOptFuelPlan = nextPlan;
+    renderWindOptOverlay(cand, nextPlan);
+  }
+
+  async function handleSelectFuelStopPriority(priority: FuelStopPriority): Promise<void> {
+    windOptFuelPriority = priority;
+    if (!windOptResult || windOptResult.status !== 'ok') return;
+    const cand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode);
+    await planFuelStopsForCandidate(cand);
+  }
+
+  async function handleSelectWindFuelType(nextFuel: FuelTypeSelection): Promise<void> {
+    fuelType = nextFuel;
+    if (!windOptResult || windOptResult.status !== 'ok') return;
+    const cand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode);
+    await planFuelStopsForCandidate(cand);
+  }
+
+  function handleSelectWindTurnaround(mins: number): void {
+    windOptTurnaroundMin = mins;
+    if (!windOptFuelPlan || !windOptResult) return;
+    const cand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode);
+    const coords = currentRouteCoords();
+    if (!cand || coords.length < 2) return;
+    windOptFuelPlan = buildFuelStopPlan({
+      dep: coords[0],
+      dest: coords[coords.length - 1],
+      baseFlightEteMin: cand.eteMin,
+      baseDistNm: cand.distNm,
+      baseFuelGal: cand.fuelGal,
+      usableFuelGal,
+      gph,
+      tasKt,
+      flightRules,
+      turnaroundPerStopMin: mins,
+      fuelType,
+      priority: windOptFuelPriority,
+      stopSlots: windOptFuelPlan.stops,
+    });
   }
 
   async function snapWindTurnPoints(
@@ -997,6 +1193,8 @@
         flightRules,
         tasKt,
         gph,
+        usableFuelGal,
+        fuelStopTurnaroundMin: windOptTurnaroundMin,
         modelLabel,
         searchWidth: grid.searchWidth,
         maxOffsetNm: grid.maxOffsetNm,
@@ -1006,9 +1204,10 @@
       });
 
       windOptResult = solved;
-      const cruiseSaved = solved.bestAtCruiseAlt?.timeSavedMin ?? 0;
-      const altDirectSaved = solved.bestAltitudeDirect?.timeSavedMin ?? 0;
-      const overallSaved = solved.bestOverall?.timeSavedMin ?? 0;
+      windOptFuelPlan = null;
+      const cruiseSaved = solved.bestAtCruiseAlt?.totalTimeSavedMin ?? 0;
+      const altDirectSaved = solved.bestAltitudeDirect?.totalTimeSavedMin ?? 0;
+      const overallSaved = solved.bestOverall?.totalTimeSavedMin ?? 0;
 
       if (
         solved.bestOverall &&
@@ -1027,23 +1226,29 @@
       } else {
         windOptSelectedMode = 'cruise';
       }
-      renderWindOptOverlay(getActiveWindOptCandidate(solved, windOptSelectedMode));
+      const initialCand = getActiveWindOptCandidate(solved, windOptSelectedMode);
+      renderWindOptOverlay(initialCand, null);
 
       await snapWindTurnPoints(solved, windOptSnapMode);
       windOptResult = { ...solved };
-      renderWindOptOverlay(getActiveWindOptCandidate(solved, windOptSelectedMode));
+      const snappedCand = getActiveWindOptCandidate(solved, windOptSelectedMode);
+      renderWindOptOverlay(snappedCand, null);
+      await planFuelStopsForCandidate(snappedCand);
     } catch (err) {
       windOptError = err instanceof Error ? err.message : 'Wind route optimization failed.';
     } finally {
       windOptLoading = false;
       windOptSnapping = false;
+      windOptFuelPlanning = false;
     }
   }
 
   function handleSelectWindOptMode(mode: 'cruise' | 'alt-direct' | 'overall'): void {
     windOptSelectedMode = mode;
     if (!windOptResult) return;
-    renderWindOptOverlay(getActiveWindOptCandidate(windOptResult, mode));
+    const cand = getActiveWindOptCandidate(windOptResult, mode);
+    renderWindOptOverlay(cand, null);
+    void planFuelStopsForCandidate(cand);
   }
 
   function handleApplyWindOptimalRoute(cand: WindRouteCandidate | null): void {
@@ -1051,8 +1256,33 @@
     if (cand.altFt !== cruiseAltFt) {
       cruiseAltFt = cand.altFt;
     }
+    const chosenFuelStops = (windOptFuelPlan?.stops ?? [])
+      .map((s) => s.selected)
+      .filter((s): s is PlannedFuelStop => s !== null);
+
+    if (chosenFuelStops.length > 0) {
+      stopEntries = chosenFuelStops.map((stop) => ({
+        id: createStopId(stop.icao),
+        code: stop.icao,
+        pointType: 'airport',
+        type: 'fuel-stop',
+        confirmedFuelAddedGal: null,
+        lat: stop.lat,
+        lon: stop.lon,
+        label: stop.name,
+        provenance: 'wind-optimal-fuel-stop',
+      }));
+      stopsInput = stopEntries.map((e) => e.code).join(', ');
+    }
+
     if (cand.turnPoints.length > 0) {
-      customWaypoints = cand.turnPoints.map((tp) =>
+      // Keep wind turning points that are not duplicates of the chosen fuel stops
+      const filteredTurns = cand.turnPoints.filter((tp) => {
+        const lat = tp.snappedFix ? tp.snappedFix.lat : tp.lat;
+        const lon = tp.snappedFix ? tp.snappedFix.lon : tp.lon;
+        return !chosenFuelStops.some((fs) => haversineNm(lat, lon, fs.lat, fs.lon) < 15);
+      });
+      customWaypoints = filteredTurns.map((tp) =>
         tp.snappedFix
           ? {
               icao: tp.snappedFix.ident,
@@ -1074,11 +1304,17 @@
             },
       );
     }
+
     clearWindOptOverlay();
     windOptResult = null;
-    recomputeAssessment(false);
-    renderMapOverlay(true);
-    void refreshClientSideProfileAndWinds(currentRouteCoords());
+    windOptFuelPlan = null;
+    if (chosenFuelStops.length > 0) {
+      void handleCheckRoute();
+    } else {
+      recomputeAssessment(false);
+      renderMapOverlay(true);
+      void refreshClientSideProfileAndWinds(currentRouteCoords());
+    }
   }
 
   function clearLiveFlightLayers(): void {
@@ -5490,6 +5726,7 @@
               class="fs-link-btn"
               on:click={() => {
                 windOptResult = null;
+                windOptFuelPlan = null;
                 clearWindOptOverlay();
               }}
             >
@@ -5561,6 +5798,39 @@
         </button>
       </div>
 
+      <div class="fs-row fs-wrap" style="margin-top:4px;gap:4px;">
+        <span class="fs-note" style="margin:0 4px 0 0;">Fuel stop turn:</span>
+        {#each [20, 35, 45, 60] as mins}
+          <button
+            type="button"
+            class="fs-chip"
+            class:fs-chip--active={windOptTurnaroundMin === mins}
+            disabled={windOptLoading}
+            on:click={() => handleSelectWindTurnaround(mins)}
+          >
+            {mins}m
+          </button>
+        {/each}
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={fuelType === '100LL'}
+          disabled={windOptLoading || windOptFuelPlanning}
+          on:click={() => void handleSelectWindFuelType('100LL')}
+        >
+          100LL
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={fuelType === 'Jet-A'}
+          disabled={windOptLoading || windOptFuelPlanning}
+          on:click={() => void handleSelectWindFuelType('Jet-A')}
+        >
+          Jet-A
+        </button>
+      </div>
+
       {#if windOptError}
         <p class="fs-note fs-warn" role="alert">{windOptError}</p>
       {:else if windOptResult}
@@ -5571,17 +5841,17 @@
           {@const hasAltDirect = Boolean(
             windOptResult.bestAltitudeDirect &&
               windOptResult.bestAltitudeDirect.altFt !== windOptResult.direct.altFt &&
-              windOptResult.bestAltitudeDirect.timeSavedMin >= 2,
+              windOptResult.bestAltitudeDirect.totalTimeSavedMin >= 2,
           )}
           {@const hasBetterOverall = Boolean(
             windOptResult.bestOverall &&
               windOptResult.bestOverall.altFt !== windOptResult.bestAtCruiseAlt.altFt &&
-              windOptResult.bestOverall.timeSavedMin > windOptResult.bestAtCruiseAlt.timeSavedMin,
+              windOptResult.bestOverall.totalTimeSavedMin > windOptResult.bestAtCruiseAlt.totalTimeSavedMin,
           )}
           <div class="fs-wp-drawer">
             <p class="fs-mono fs-note">
               <strong>Direct ({formatFlightLevelOrFt(windOptResult.direct.altFt)}):</strong>
-              {windOptResult.direct.distNm} NM · {formatEteHm(windOptResult.direct.eteMin)} · {windOptResult.direct.fuelGal}g ({formatWindComponentLabel(windOptResult.direct.avgTailwindKt)})
+              {windOptResult.direct.distNm} NM · {formatEteHm(windOptResult.direct.eteMin)} flight{#if windOptResult.direct.requiredFuelStops > 0} + {windOptResult.direct.requiredFuelStops} fuel {windOptResult.direct.requiredFuelStops === 1 ? 'stop' : 'stops'} ({formatEteHm(windOptResult.direct.groundTurnaroundMin)}) = <strong>{formatEteHm(windOptResult.direct.totalTripMin)} total</strong>{/if} · {windOptResult.direct.fuelGal}g ({formatWindComponentLabel(windOptResult.direct.avgTailwindKt)})
             </p>
             {#if hasAltDirect || hasBetterOverall}
               <div class="fs-row fs-wrap" style="gap:4px;">
@@ -5592,8 +5862,8 @@
                   on:click={() => handleSelectWindOptMode('cruise')}
                 >
                   Lateral @ {formatFlightLevelOrFt(windOptResult.bestAtCruiseAlt.altFt)}
-                  {#if windOptResult.bestAtCruiseAlt.timeSavedMin >= 2}
-                    (-{windOptResult.bestAtCruiseAlt.timeSavedMin}m)
+                  {#if windOptResult.bestAtCruiseAlt.totalTimeSavedMin >= 2}
+                    (-{windOptResult.bestAtCruiseAlt.totalTimeSavedMin}m)
                   {/if}
                 </button>
                 {#if hasAltDirect && windOptResult.bestAltitudeDirect}
@@ -5603,7 +5873,7 @@
                     class:fs-chip--active={windOptSelectedMode === 'alt-direct'}
                     on:click={() => handleSelectWindOptMode('alt-direct')}
                   >
-                    Direct @ {formatFlightLevelOrFt(windOptResult.bestAltitudeDirect.altFt)} (-{windOptResult.bestAltitudeDirect.timeSavedMin}m)
+                    Direct @ {formatFlightLevelOrFt(windOptResult.bestAltitudeDirect.altFt)} (-{windOptResult.bestAltitudeDirect.totalTimeSavedMin}m)
                   </button>
                 {/if}
                 {#if hasBetterOverall && windOptResult.bestOverall}
@@ -5613,13 +5883,13 @@
                     class:fs-chip--active={windOptSelectedMode === 'overall'}
                     on:click={() => handleSelectWindOptMode('overall')}
                   >
-                    Best Overall: {formatFlightLevelOrFt(windOptResult.bestOverall.altFt)} (-{windOptResult.bestOverall.timeSavedMin}m)
+                    Best Overall: {formatFlightLevelOrFt(windOptResult.bestOverall.altFt)} (-{windOptResult.bestOverall.totalTimeSavedMin}m)
                   </button>
                 {/if}
               </div>
             {/if}
 
-            {#if activeCand && activeCand.isDirectOptimal && activeCand.altFt === windOptResult.direct.altFt}
+            {#if activeCand && activeCand.isDirectOptimal && activeCand.altFt === windOptResult.direct.altFt && activeCand.requiredFuelStops === 0}
               <p class="fs-note">
                 <strong>Direct is already optimal</strong> for wind at {formatFlightLevelOrFt(activeCand.altFt)} (±{windOptResult.maxOffsetNm} NM corridor, {windOptResult.modelLabel}, {windOptResult.coveragePct}% grid coverage).
               </p>
@@ -5627,22 +5897,102 @@
               <p class="fs-mono fs-note fs-tw">
                 <strong>{windOptSelectedMode === 'alt-direct' ? 'Best Altitude (Direct)' : 'Wind-Optimal'} ({formatFlightLevelOrFt(activeCand.altFt)}):</strong>
                 {activeCand.distNm} NM ({activeCand.extraDistNm > 0 ? `+${activeCand.extraDistNm} NM` : 'direct'}) ·
-                {formatEteHm(activeCand.eteMin)}
-                (Saves {activeCand.timeSavedMin}m · -{activeCand.fuelSavedGal}g · {formatWindComponentLabel(activeCand.avgTailwindKt)})
+                {formatEteHm(activeCand.eteMin)} flight{#if activeCand.requiredFuelStops > 0} + {activeCand.requiredFuelStops} fuel {activeCand.requiredFuelStops === 1 ? 'stop' : 'stops'} = <strong>{formatEteHm(windOptFuelPlan ? windOptFuelPlan.totalTripMin : activeCand.totalTripMin)} total</strong>{/if}
+                {#if activeCand.totalTimeSavedMin >= 2}
+                  (Saves {activeCand.totalTimeSavedMin}m total{#if activeCand.requiredFuelStops < windOptResult.direct.requiredFuelStops} · {windOptResult.direct.requiredFuelStops - activeCand.requiredFuelStops} fewer stop{/if} · -{activeCand.fuelSavedGal}g · {formatWindComponentLabel(activeCand.avgTailwindKt)})
+                {:else}
+                  ({formatWindComponentLabel(activeCand.avgTailwindKt)})
+                {/if}
               </p>
               {#if activeCand.turnPoints.length > 0}
                 <p class="fs-mono fs-note">
-                  Route: {depInput.trim().toUpperCase()} → {activeCand.turnPoints.map((tp) => (tp.snappedFix ? tp.snappedFix.ident : tp.label)).join(' → ')} → {destInput.trim().toUpperCase()}
+                  Track: {depInput.trim().toUpperCase()} → {activeCand.turnPoints.map((tp) => (tp.snappedFix ? tp.snappedFix.ident : tp.label)).join(' → ')} → {destInput.trim().toUpperCase()}
                   {#if windOptSnapping} (snapping…){/if}
                 </p>
               {/if}
-              <div class="fs-row fs-wrap">
+
+              {#if activeCand.requiredFuelStops > 0}
+                <div style="margin-top:6px;padding:6px 8px;border:1px solid rgba(245,158,11,0.35);border-radius:6px;background:rgba(120,53,15,0.16);">
+                  <div class="fs-section-head" style="margin-bottom:4px;">
+                    <span class="fs-mono" style="font-size:11px;font-weight:700;color:#fde68a;">
+                      ⛽ Auto Fuel {activeCand.requiredFuelStops === 1 ? 'Stop' : 'Stops'} ({usableFuelGal}g usable · {flightRules === 'IFR' ? '45m' : '30m'} reserve)
+                    </span>
+                    <div class="fs-row" style="gap:4px;">
+                      <button
+                        type="button"
+                        class="fs-chip"
+                        class:fs-chip--active={windOptFuelPriority === 'fastest'}
+                        disabled={windOptFuelPlanning}
+                        on:click={() => void handleSelectFuelStopPriority('fastest')}
+                      >
+                        Fastest Stop
+                      </button>
+                      <button
+                        type="button"
+                        class="fs-chip"
+                        class:fs-chip--active={windOptFuelPriority === 'cheapest'}
+                        disabled={windOptFuelPlanning}
+                        on:click={() => void handleSelectFuelStopPriority('cheapest')}
+                      >
+                        Cheapest {fuelType}
+                      </button>
+                    </div>
+                  </div>
+                  {#if windOptFuelPlanning}
+                    <p class="fs-note">Finding optimal {fuelType} fuel stops along route…</p>
+                  {:else if windOptFuelPlan}
+                    {#each windOptFuelPlan.stops as slot}
+                      <div style="margin-bottom:4px;">
+                        {#if slot.selected}
+                          <p class="fs-mono fs-note" style="margin:0;">
+                            <strong>Stop {slot.stopIndex + 1}: {slot.selected.icao}</strong> ({slot.selected.name})
+                            {#if slot.selected.priceDollars != null}
+                              · <strong>${slot.selected.priceDollars.toFixed(2)} {fuelType}</strong>{#if slot.selected.fboName} ({slot.selected.fboName}){/if}
+                            {:else}
+                              · {fuelType} price unverified
+                            {/if}
+                            · +{slot.selected.detourNm} NM (+{slot.selected.detourMin}m)
+                          </p>
+                          {#if slot.alternatives.length > 1}
+                            <div class="fs-row fs-wrap" style="gap:4px;margin-top:3px;">
+                              {#each slot.alternatives as alt}
+                                <button
+                                  type="button"
+                                  class="fs-chip"
+                                  class:fs-chip--active={slot.selected.icao === alt.icao}
+                                  on:click={() => handlePickFuelStopAlternative(slot.stopIndex, alt)}
+                                >
+                                  {alt.icao}{#if alt.priceDollars != null} ${alt.priceDollars.toFixed(2)}{/if} (+{alt.detourMin}m)
+                                </button>
+                              {/each}
+                            </div>
+                          {/if}
+                        {:else}
+                          <p class="fs-note fs-warn" style="margin:0;">
+                            Stop {slot.stopIndex + 1}: No airport found within 45 NM of midpoint ({slot.target.lat.toFixed(2)}, {slot.target.lon.toFixed(2)}).
+                          </p>
+                        {/if}
+                      </div>
+                    {/each}
+                    {#each windOptFuelPlan.legs as leg}
+                      <p class="fs-mono fs-note" style="margin:1px 0;" class:fs-warn={leg.exceedsSafeEndurance}>
+                        Leg {leg.legIndex + 1}: {leg.fromLabel} → {leg.toLabel} · {leg.distNm} NM · {formatEteHm(leg.eteMin)} · {leg.fuelGal}g ({leg.remainingGal}g rem{leg.exceedsSafeEndurance ? ' ⚠' : ' ✓'})
+                      </p>
+                    {/each}
+                    <p class="fs-mono fs-note" style="margin:3px 0 0 0;">
+                      <strong>Door-to-Door: {formatEteHm(windOptFuelPlan.totalTripMin)}</strong> ({formatEteHm(windOptFuelPlan.totalFlightMin)} flight + {formatEteHm(windOptFuelPlan.groundTurnaroundMin)} ground){#if windOptFuelPlan.estimatedFuelCostDollars != null} · ~${windOptFuelPlan.estimatedFuelCostDollars.toLocaleString()} est. {fuelType} uplift{/if}
+                    </p>
+                  {/if}
+                </div>
+              {/if}
+
+              <div class="fs-row fs-wrap" style="margin-top:6px;">
                 <button
                   type="button"
                   class="fs-btn fs-btn--primary"
                   on:click={() => handleApplyWindOptimalRoute(activeCand)}
                 >
-                  Apply to Route
+                  {windOptFuelPlan && windOptFuelPlan.stops.some((s) => s.selected) ? 'Apply Route & Fuel Stops' : 'Apply to Route'}
                 </button>
               </div>
             {/if}
@@ -5653,7 +6003,7 @@
         {/if}
       {:else}
         <p class="fs-note">
-          Searches lateral wind tracks ({windOptSearchWidth === 'jet-stream' ? 'up to ±550 NM around jet cores' : windOptSearchWidth === 'wide' ? 'up to ±350 NM' : 'up to ±150 NM'}) plus legal FAA altitudes, and snaps turns to {windOptSnapMode === 'airports' ? 'airports' : windOptSnapMode === 'coords' ? 'exact coordinates' : 'fixes/VORs (with airport fallback)'}. Explicit click only.
+          Minimizes total door-to-door time (wind flight time + required fuel stops @ {usableFuelGal}g usable / {windOptTurnaroundMin}m turnaround) across lateral tracks and legal FAA altitudes. Explicit click only.
         </p>
       {/if}
     </div>

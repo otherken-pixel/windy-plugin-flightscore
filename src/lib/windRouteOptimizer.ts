@@ -1,0 +1,482 @@
+/**
+ * Client-side Wind-Optimal Lateral + Vertical Route Solver (100% in-browser, Windy TOS compliant).
+ *
+ * Uses Windy meteogram/point upper-wind forecasts sampled across a corridor grid
+ * at each slice's progressed crossing ETA, then solves a shortest-time DAG across
+ * lateral offsets (left/right of great-circle track) and adjacent legal FAA altitudes.
+ *
+ * Safety & honesty invariants:
+ * - Zero Windy weather data is ever uploaded to any server.
+ * - Fails closed (`status: 'incomplete'`) when < 70% of grid nodes have valid wind.
+ * - Clearly distinguishes "Direct is already optimal" (within 2 min) from meaningful savings.
+ * - Explicit scope disclaimer: optimizes for wind time only (does not clear SUAs, TFRs,
+ *   terrain/MEA, or convective cells).
+ */
+
+import { computeTailwindKt, computeTrueCourseDeg } from './altitudeOptimizer';
+import { haversineNm, type RouteCoordPoint } from './routeGeo';
+
+export const MIN_WIND_ROUTE_NM = 80;
+export const MIN_SIGNIFICANT_SAVINGS_MIN = 2;
+export const MIN_GRID_COVERAGE_RATIO = 0.7;
+
+export interface CorridorGridNode {
+  id: string;
+  sliceIndex: number; // -1 = dep, 0..S-1 = interior slices, S = dest
+  offsetIndex: number; // 0..4 (2 = centerline)
+  offsetNm: number; // negative = left of track, positive = right of track
+  lat: number;
+  lon: number;
+  crossingEpochMs: number;
+}
+
+export interface CorridorWindSample {
+  /** Altitude (ft) -> wind vector (speedKt, dirFromDeg). */
+  windByAltFt: Record<number, { windDirDeg: number; windSpeedKt: number } | null>;
+}
+
+export interface WindOptimalTurnPoint {
+  lat: number;
+  lon: number;
+  offsetNm: number;
+  label: string;
+  /** Optional Phase 2 snapped FAA/AWC named fix or VOR navaid. */
+  snappedFix?: {
+    ident: string;
+    name: string;
+    subtype: string;
+    lat: number;
+    lon: number;
+    distanceNm: number;
+    source: string;
+  } | null;
+}
+
+export interface WindRouteCandidate {
+  altFt: number;
+  distNm: number;
+  eteMin: number;
+  fuelGal: number;
+  avgTailwindKt: number;
+  timeSavedMin: number;
+  fuelSavedGal: number;
+  extraDistNm: number;
+  isDirectOptimal: boolean;
+  /** Full ordered track coordinates `[dep, ...turns, dest]` for map polyline. */
+  trackCoords: Array<{ lat: number; lon: number; label: string }>;
+  /** Simplified turning points (max 3) to insert as Fly-over waypoints. */
+  turnPoints: WindOptimalTurnPoint[];
+}
+
+export interface WindRouteOptimizationResult {
+  status: 'ok' | 'too-short' | 'incomplete';
+  reason?: string;
+  modelLabel: string;
+  direct: {
+    altFt: number;
+    distNm: number;
+    eteMin: number;
+    fuelGal: number;
+    avgTailwindKt: number;
+  };
+  bestAtCruiseAlt: WindRouteCandidate | null;
+  bestOverall: WindRouteCandidate | null;
+  candidateAltsFt: number[];
+  sampledNodes: number;
+  validNodes: number;
+  coveragePct: number;
+  scopeDisclaimer: string;
+}
+
+const EARTH_RADIUS_NM = 3440.065;
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+
+/** Spherical destination point given start `(lat, lon)`, initial true bearing (deg), and distance (NM). */
+export function destinationPointNm(
+  latDeg: number,
+  lonDeg: number,
+  bearingDeg: number,
+  distNm: number,
+): { lat: number; lon: number } {
+  if (Math.abs(distNm) < 0.01) return { lat: latDeg, lon: lonDeg };
+  const angDist = distNm / EARTH_RADIUS_NM;
+  const brng = bearingDeg * DEG_TO_RAD;
+  const lat1 = latDeg * DEG_TO_RAD;
+  const lon1 = lonDeg * DEG_TO_RAD;
+
+  const lat2 = Math.asin(
+    Math.sin(lat1) * Math.cos(angDist) + Math.cos(lat1) * Math.sin(angDist) * Math.cos(brng),
+  );
+  const lon2 =
+    lon1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(angDist) * Math.cos(lat1),
+      Math.cos(angDist) - Math.sin(lat1) * Math.sin(lat2),
+    );
+  return {
+    lat: Math.round(lat2 * RAD_TO_DEG * 10000) / 10000,
+    lon: Math.round((((lon2 * RAD_TO_DEG + 540) % 360) - 180) * 10000) / 10000,
+  };
+}
+
+/** Build the 2D corridor sampling grid (interior slices x 5 lateral offsets) between `dep` and `dest`. */
+export function buildCorridorWindGrid(opts: {
+  dep: RouteCoordPoint;
+  dest: RouteCoordPoint;
+  etdEpochMs: number;
+  tasKt: number;
+}): {
+  directDistNm: number;
+  slices: CorridorGridNode[][];
+  allNodes: CorridorGridNode[];
+} {
+  const { dep, dest, etdEpochMs, tasKt } = opts;
+  const directDistNm = haversineNm(dep.lat, dep.lon, dest.lat, dest.lon);
+  const bearing = computeTrueCourseDeg(dep.lat, dep.lon, dest.lat, dest.lon);
+  const directEteMin = (directDistNm / Math.max(55, tasKt)) * 60;
+
+  const numSlices = directDistNm >= 700 ? 5 : directDistNm >= 350 ? 4 : 3;
+  const maxOffsetNm = Math.min(90, Math.max(25, Math.round(directDistNm * 0.16)));
+  const offsets = [-maxOffsetNm, -Math.round(maxOffsetNm / 2), 0, Math.round(maxOffsetNm / 2), maxOffsetNm];
+
+  const slices: CorridorGridNode[][] = [];
+  const allNodes: CorridorGridNode[] = [];
+
+  for (let s = 0; s < numSlices; s++) {
+    const frac = (s + 1) / (numSlices + 1);
+    const center = destinationPointNm(dep.lat, dep.lon, bearing, directDistNm * frac);
+    const crossingEpochMs = Math.round(etdEpochMs + directEteMin * frac * 60_000);
+    const row: CorridorGridNode[] = [];
+    for (let o = 0; o < offsets.length; o++) {
+      const offNm = offsets[o];
+      const pt =
+        offNm === 0
+          ? center
+          : destinationPointNm(
+              center.lat,
+              center.lon,
+              (bearing + (offNm > 0 ? 90 : 270)) % 360,
+              Math.abs(offNm),
+            );
+      const node: CorridorGridNode = {
+        id: `s${s}_o${o}`,
+        sliceIndex: s,
+        offsetIndex: o,
+        offsetNm: offNm,
+        lat: pt.lat,
+        lon: pt.lon,
+        crossingEpochMs,
+      };
+      row.push(node);
+      allNodes.push(node);
+    }
+    slices.push(row);
+  }
+
+  return { directDistNm, slices, allNodes };
+}
+
+/** Build candidate legal FAA altitudes around `cruiseAltFt` (same parity +/- 2,000 ft). */
+export function buildCandidateWindAlts(cruiseAltFt: number, flightRules: 'VFR' | 'IFR'): number[] {
+  const maxAlt = flightRules === 'IFR' ? 31000 : 17500;
+  const minAlt = flightRules === 'IFR' ? 3000 : 3500;
+  const cands = [cruiseAltFt];
+  if (cruiseAltFt - 2000 >= minAlt) cands.push(cruiseAltFt - 2000);
+  if (cruiseAltFt + 2000 <= maxAlt) cands.push(cruiseAltFt + 2000);
+  return [...new Set(cands)].sort((a, b) => a - b);
+}
+
+function edgeMinutesAndTailwind(
+  a: { lat: number; lon: number },
+  b: { lat: number; lon: number },
+  windA: { windDirDeg: number; windSpeedKt: number } | null,
+  windB: { windDirDeg: number; windSpeedKt: number } | null,
+  tasKt: number,
+): { distNm: number; min: number; tailwindKt: number } {
+  const distNm = haversineNm(a.lat, a.lon, b.lat, b.lon);
+  const course = computeTrueCourseDeg(a.lat, a.lon, b.lat, b.lon);
+  const twA = windA ? computeTailwindKt(windA.windDirDeg, windA.windSpeedKt, course) : null;
+  const twB = windB ? computeTailwindKt(windB.windDirDeg, windB.windSpeedKt, course) : null;
+  const tw =
+    twA != null && twB != null
+      ? (twA + twB) / 2
+      : twA != null
+        ? twA
+        : twB != null
+          ? twB
+          : 0;
+  const gs = Math.max(40, tasKt + tw);
+  return { distNm, min: (distNm / gs) * 60, tailwindKt: tw };
+}
+
+function formatCoordLabel(lat: number, lon: number): string {
+  const ns = lat >= 0 ? 'N' : 'S';
+  const ew = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}${ns}/${Math.abs(lon).toFixed(2)}${ew}`;
+}
+
+/**
+ * Solve the minimum-time lateral path across the sampled corridor wind grid for one or more
+ * candidate legal FAA altitudes.
+ */
+export function solveWindOptimalRoute(opts: {
+  dep: RouteCoordPoint;
+  dest: RouteCoordPoint;
+  etdEpochMs: number;
+  cruiseAltFt: number;
+  flightRules: 'VFR' | 'IFR';
+  tasKt: number;
+  gph: number;
+  modelLabel: string;
+  slices: CorridorGridNode[][];
+  samplesByNodeId: Record<string, CorridorWindSample>;
+  depSample?: CorridorWindSample | null;
+  destSample?: CorridorWindSample | null;
+  candidateAltsFt?: number[];
+}): WindRouteOptimizationResult {
+  const { dep, dest, cruiseAltFt, flightRules, tasKt, gph, modelLabel, slices, samplesByNodeId } = opts;
+  const directDistNm = Math.round(haversineNm(dep.lat, dep.lon, dest.lat, dest.lon) * 10) / 10;
+  const scopeDisclaimer =
+    'Optimizes for wind time only — does not clear SUAs, TFRs, terrain/MEA, or convective cells.';
+
+  if (directDistNm < MIN_WIND_ROUTE_NM || slices.length === 0) {
+    const eteMin = Math.round((directDistNm / Math.max(55, tasKt)) * 60);
+    return {
+      status: 'too-short',
+      reason: `Lateral wind routing requires at least ${MIN_WIND_ROUTE_NM} NM (current route is ${Math.round(directDistNm)} NM).`,
+      modelLabel,
+      direct: {
+        altFt: cruiseAltFt,
+        distNm: Math.round(directDistNm),
+        eteMin,
+        fuelGal: Math.round(((eteMin / 60) * gph) * 10) / 10,
+        avgTailwindKt: 0,
+      },
+      bestAtCruiseAlt: null,
+      bestOverall: null,
+      candidateAltsFt: [cruiseAltFt],
+      sampledNodes: 0,
+      validNodes: 0,
+      coveragePct: 0,
+      scopeDisclaimer,
+    };
+  }
+
+  const candidateAltsFt = opts.candidateAltsFt?.length
+    ? opts.candidateAltsFt
+    : buildCandidateWindAlts(cruiseAltFt, flightRules);
+
+  const allNodes = slices.flat();
+  const validAtCruise = allNodes.filter((n) => samplesByNodeId[n.id]?.windByAltFt[cruiseAltFt] != null).length;
+  const coverageRatio = allNodes.length > 0 ? validAtCruise / allNodes.length : 0;
+  const coveragePct = Math.round(coverageRatio * 100);
+
+  const solveForAlt = (altFt: number) => {
+    const getW = (id: string) => samplesByNodeId[id]?.windByAltFt[altFt] ?? null;
+    const depW = opts.depSample?.windByAltFt[altFt] ?? getW(slices[0][2].id);
+    const destW = opts.destSample?.windByAltFt[altFt] ?? getW(slices[slices.length - 1][2].id);
+
+    // 1. Direct centerline evaluation through slices[s][2]
+    let directMin = 0;
+    let directDist = 0;
+    let directWeightedTw = 0;
+    let prevPt: { lat: number; lon: number } = dep;
+    let prevW = depW;
+    for (let s = 0; s < slices.length; s++) {
+      const center = slices[s][2];
+      const w = getW(center.id);
+      const seg = edgeMinutesAndTailwind(prevPt, center, prevW, w, tasKt);
+      directMin += seg.min;
+      directDist += seg.distNm;
+      directWeightedTw += seg.tailwindKt * seg.distNm;
+      prevPt = center;
+      prevW = w;
+    }
+    const lastDirect = edgeMinutesAndTailwind(prevPt, dest, prevW, destW, tasKt);
+    directMin += lastDirect.min;
+    directDist += lastDirect.distNm;
+    directWeightedTw += lastDirect.tailwindKt * lastDirect.distNm;
+    const directAvgTw = directDist > 0 ? Math.round(directWeightedTw / directDist) : 0;
+
+    // 2. DP shortest-time path across slices (allow lateral step <= 1 column per slice for smooth track)
+    const S = slices.length;
+    const O = slices[0].length;
+    const dpMin: number[][] = Array.from({ length: S }, () => Array(O).fill(Infinity));
+    const dpDist: number[][] = Array.from({ length: S }, () => Array(O).fill(0));
+    const dpWeightedTw: number[][] = Array.from({ length: S }, () => Array(O).fill(0));
+    const parent: number[][] = Array.from({ length: S }, () => Array(O).fill(-1));
+
+    // From dep -> slice 0 (all offsets reachable from dep, capped to middle 3 if close)
+    for (let o = 0; o < O; o++) {
+      const node = slices[0][o];
+      const seg = edgeMinutesAndTailwind(dep, node, depW, getW(node.id), tasKt);
+      dpMin[0][o] = seg.min;
+      dpDist[0][o] = seg.distNm;
+      dpWeightedTw[0][o] = seg.tailwindKt * seg.distNm;
+    }
+
+    for (let s = 1; s < S; s++) {
+      for (let o = 0; o < O; o++) {
+        const curNode = slices[s][o];
+        const curW = getW(curNode.id);
+        for (let prevO = Math.max(0, o - 1); prevO <= Math.min(O - 1, o + 1); prevO++) {
+          const prevNode = slices[s - 1][prevO];
+          const seg = edgeMinutesAndTailwind(prevNode, curNode, getW(prevNode.id), curW, tasKt);
+          const candMin = dpMin[s - 1][prevO] + seg.min;
+          if (candMin < dpMin[s][o]) {
+            dpMin[s][o] = candMin;
+            dpDist[s][o] = dpDist[s - 1][prevO] + seg.distNm;
+            dpWeightedTw[s][o] = dpWeightedTw[s - 1][prevO] + seg.tailwindKt * seg.distNm;
+            parent[s][o] = prevO;
+          }
+        }
+      }
+    }
+
+    // Best final edge slice S-1 -> dest
+    let bestEndO = 2;
+    let bestTotalMin = Infinity;
+    let bestTotalDist = directDist;
+    let bestTotalWeightedTw = directWeightedTw;
+
+    for (let o = 0; o < O; o++) {
+      const node = slices[S - 1][o];
+      const seg = edgeMinutesAndTailwind(node, dest, getW(node.id), destW, tasKt);
+      const totalMin = dpMin[S - 1][o] + seg.min;
+      if (totalMin < bestTotalMin) {
+        bestTotalMin = totalMin;
+        bestTotalDist = dpDist[S - 1][o] + seg.distNm;
+        bestTotalWeightedTw = dpWeightedTw[S - 1][o] + seg.tailwindKt * seg.distNm;
+        bestEndO = o;
+      }
+    }
+
+    // Reconstruct path
+    const chosenNodes: CorridorGridNode[] = [];
+    let curO = bestEndO;
+    for (let s = S - 1; s >= 0; s--) {
+      chosenNodes.unshift(slices[s][curO]);
+      curO = parent[s][curO];
+    }
+
+    // Keep only non-zero offset nodes as turning points (max 3 evenly selected)
+    const deviated = chosenNodes.filter((n) => n.offsetNm !== 0);
+    const selectedTurns =
+      deviated.length <= 3
+        ? deviated
+        : [deviated[0], deviated[Math.floor(deviated.length / 2)], deviated[deviated.length - 1]];
+
+    const directEteMin = Math.round(directMin);
+    const optEteMin = Math.round(bestTotalMin);
+    const timeSavedMin = Math.max(0, directEteMin - optEteMin);
+    const isDirectOptimal = timeSavedMin < MIN_SIGNIFICANT_SAVINGS_MIN || selectedTurns.length === 0;
+
+    const directFuelGal = Math.round(((directMin / 60) * gph) * 10) / 10;
+    const optFuelGal = Math.round(((bestTotalMin / 60) * gph) * 10) / 10;
+    const fuelSavedGal = Math.max(0, Math.round((directFuelGal - optFuelGal) * 10) / 10);
+
+    const turnPoints: WindOptimalTurnPoint[] = isDirectOptimal
+      ? []
+      : selectedTurns.map((n) => ({
+          lat: n.lat,
+          lon: n.lon,
+          offsetNm: n.offsetNm,
+          label: formatCoordLabel(n.lat, n.lon),
+        }));
+
+    const trackCoords = [
+      { lat: dep.lat, lon: dep.lon, label: dep.icao },
+      ...turnPoints.map((tp) => ({ lat: tp.lat, lon: tp.lon, label: tp.label })),
+      { lat: dest.lat, lon: dest.lon, label: dest.icao },
+    ];
+
+    const candidate: WindRouteCandidate = {
+      altFt,
+      distNm: isDirectOptimal ? Math.round(directDist) : Math.round(bestTotalDist),
+      eteMin: isDirectOptimal ? directEteMin : optEteMin,
+      fuelGal: isDirectOptimal ? directFuelGal : optFuelGal,
+      avgTailwindKt: isDirectOptimal
+        ? directAvgTw
+        : bestTotalDist > 0
+          ? Math.round(bestTotalWeightedTw / bestTotalDist)
+          : 0,
+      timeSavedMin: isDirectOptimal ? 0 : timeSavedMin,
+      fuelSavedGal: isDirectOptimal ? 0 : fuelSavedGal,
+      extraDistNm: isDirectOptimal ? 0 : Math.max(0, Math.round(bestTotalDist - directDist)),
+      isDirectOptimal,
+      trackCoords,
+      turnPoints,
+    };
+
+    return {
+      directAtAlt: {
+        altFt,
+        distNm: Math.round(directDist),
+        eteMin: directEteMin,
+        fuelGal: directFuelGal,
+        avgTailwindKt: directAvgTw,
+      },
+      candidate,
+    };
+  };
+
+  if (coverageRatio < MIN_GRID_COVERAGE_RATIO) {
+    const fallbackEte = Math.round((directDistNm / Math.max(55, tasKt)) * 60);
+    return {
+      status: 'incomplete',
+      reason: `Upper wind data available for only ${validAtCruise}/${allNodes.length} corridor points (${coveragePct}%) — cannot reliably compare wind routes.`,
+      modelLabel,
+      direct: {
+        altFt: cruiseAltFt,
+        distNm: Math.round(directDistNm),
+        eteMin: fallbackEte,
+        fuelGal: Math.round(((fallbackEte / 60) * gph) * 10) / 10,
+        avgTailwindKt: 0,
+      },
+      bestAtCruiseAlt: null,
+      bestOverall: null,
+      candidateAltsFt,
+      sampledNodes: allNodes.length,
+      validNodes: validAtCruise,
+      coveragePct,
+      scopeDisclaimer,
+    };
+  }
+
+  const cruiseSolved = solveForAlt(cruiseAltFt);
+  let bestOverall = cruiseSolved.candidate;
+
+  for (const altFt of candidateAltsFt) {
+    if (altFt === cruiseAltFt) continue;
+    const validAtAlt = allNodes.filter((n) => samplesByNodeId[n.id]?.windByAltFt[altFt] != null).length;
+    if (validAtAlt / allNodes.length < MIN_GRID_COVERAGE_RATIO) continue;
+    const solved = solveForAlt(altFt);
+    // Compute savings relative to direct at user's planned cruiseAltFt
+    const savedVsCruiseDirect = Math.max(0, cruiseSolved.directAtAlt.eteMin - solved.candidate.eteMin);
+    const fuelSavedVsCruiseDirect = Math.max(
+      0,
+      Math.round((cruiseSolved.directAtAlt.fuelGal - solved.candidate.fuelGal) * 10) / 10,
+    );
+    if (solved.candidate.eteMin < bestOverall.eteMin) {
+      bestOverall = {
+        ...solved.candidate,
+        timeSavedMin: savedVsCruiseDirect,
+        fuelSavedGal: fuelSavedVsCruiseDirect,
+      };
+    }
+  }
+
+  return {
+    status: 'ok',
+    modelLabel,
+    direct: cruiseSolved.directAtAlt,
+    bestAtCruiseAlt: cruiseSolved.candidate,
+    bestOverall,
+    candidateAltsFt,
+    sampledNodes: allNodes.length,
+    validNodes: validAtCruise,
+    coveragePct,
+    scopeDisclaimer,
+  };
+}

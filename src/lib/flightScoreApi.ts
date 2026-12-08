@@ -219,6 +219,27 @@ export async function findNearestAirports(
   return Array.isArray(data.airports) ? data.airports : [];
 }
 
+/**
+ * Find nearest FAA/AWC named fix or VOR navaid to a coordinate turning point (for ATC-fileable
+ * wind-optimal routes). Never sends Windy weather data — only geometric lat/lon coordinates.
+ */
+export async function findNearestNavFix(
+  lat: number,
+  lon: number,
+  radiusNm = 25,
+  apiUrl = DEFAULT_WINDY_API_URL,
+): Promise<NavSearchHit | null> {
+  try {
+    const url = `${apiUrl}?action=nearest-fix&lat=${encodeURIComponent(lat.toFixed(4))}&lon=${encodeURIComponent(lon.toFixed(4))}&radiusNm=${encodeURIComponent(String(radiusNm))}`;
+    const res = await fetch(url, { method: 'GET', credentials: 'omit' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { fixes?: NavSearchHit[] };
+    return Array.isArray(data.fixes) && data.fixes.length > 0 ? data.fixes[0] : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchRouteWeather(
   stations: string[],
   apiUrl = DEFAULT_WINDY_API_URL,

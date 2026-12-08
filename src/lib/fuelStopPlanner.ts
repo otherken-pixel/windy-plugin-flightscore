@@ -224,11 +224,11 @@ export function computeRefuelTargetZones(
   const numLegs = requiredStops + 1;
   for (let s = 0; s < requiredStops; s++) {
     const frac = (s + 1) / numLegs;
-    const prevFrac = s / numLegs;
-    const nextFrac = (s + 2) / numLegs;
-    const pt = interpolateAt(totalDist * frac);
-    const prevPt = interpolateAt(totalDist * prevFrac);
-    const nextPt = interpolateAt(totalDist * nextFrac);
+    const targetNm = totalDist * frac;
+    const localSpanNm = Math.min(60, Math.max(20, totalDist / (numLegs * 3)));
+    const pt = interpolateAt(targetNm);
+    const prevPt = interpolateAt(targetNm - localSpanNm);
+    const nextPt = interpolateAt(targetNm + localSpanNm);
     zones.push({
       stopIndex: s,
       fraction: frac,

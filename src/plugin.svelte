@@ -1276,19 +1276,28 @@
     }
 
     if (cand.turnPoints.length > 0) {
-      // Keep wind turning points that are not duplicates of the chosen fuel stops
+      const depCoord = cand.trackCoords[0];
+      const fuelStopDepDists = chosenFuelStops.map((fs) =>
+        depCoord ? haversineNm(depCoord.lat, depCoord.lon, fs.lat, fs.lon) : 0,
+      );
+      // Keep wind turning points that are not duplicates of the chosen fuel stops,
+      // and place each turn after the appropriate fuel stop index in geographic order.
       const filteredTurns = cand.turnPoints.filter((tp) => {
         const lat = tp.snappedFix ? tp.snappedFix.lat : tp.lat;
         const lon = tp.snappedFix ? tp.snappedFix.lon : tp.lon;
         return !chosenFuelStops.some((fs) => haversineNm(lat, lon, fs.lat, fs.lon) < 15);
       });
-      customWaypoints = filteredTurns.map((tp) =>
-        tp.snappedFix
+      customWaypoints = filteredTurns.map((tp) => {
+        const lat = tp.snappedFix ? tp.snappedFix.lat : tp.lat;
+        const lon = tp.snappedFix ? tp.snappedFix.lon : tp.lon;
+        const turnDist = depCoord ? haversineNm(depCoord.lat, depCoord.lon, lat, lon) : 0;
+        const afterIdx = fuelStopDepDists.filter((d) => d < turnDist).length;
+        return tp.snappedFix
           ? {
               icao: tp.snappedFix.ident,
               lat: tp.snappedFix.lat,
               lon: tp.snappedFix.lon,
-              afterIcaoIndex: 0,
+              afterIcaoIndex: afterIdx,
               pointType: tp.snappedFix.pointType,
               label: tp.snappedFix.name,
               provenance: tp.snappedFix.source,
@@ -1297,19 +1306,19 @@
               icao: tp.label,
               lat: tp.lat,
               lon: tp.lon,
-              afterIcaoIndex: 0,
+              afterIcaoIndex: afterIdx,
               pointType: 'coordinate',
               label: tp.label,
               provenance: 'wind-optimal',
-            },
-      );
+            };
+      });
     }
 
     clearWindOptOverlay();
     windOptResult = null;
     windOptFuelPlan = null;
     if (chosenFuelStops.length > 0) {
-      void handleCheckRoute();
+      void refreshWeather();
     } else {
       recomputeAssessment(false);
       renderMapOverlay(true);

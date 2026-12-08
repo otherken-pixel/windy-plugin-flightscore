@@ -122,11 +122,17 @@ export function findNextPlannedLandingLeg(
     if (isFinalLeg) {
       return { legIndex: i, code: coords[i + 1].icao, hasLaterLegs: false };
     }
-    const navStopType = navLog?.legs[i]?.stopTypeAfter;
-    if (navStopType && isLandingDwellStop(navStopType)) {
-      return { legIndex: i, code: coords[i + 1].icao, hasLaterLegs: true };
+    const navLeg = navLog?.legs[i];
+    if (navLeg) {
+      if (navLeg.stopTypeAfter && isLandingDwellStop(navLeg.stopTypeAfter)) {
+        return { legIndex: i, code: coords[i + 1].icao, hasLaterLegs: true };
+      }
+      continue;
     }
-    const entry = stopEntries?.[i];
+    if (coords[i + 1].isCoordinateWaypoint) continue;
+    const entry = stopEntries?.find(
+      (e) => e.code.trim().toUpperCase() === coords[i + 1].icao.trim().toUpperCase(),
+    );
     if (entry && isLandingDwellStop(entry.type)) {
       return { legIndex: i, code: coords[i + 1].icao, hasLaterLegs: true };
     }

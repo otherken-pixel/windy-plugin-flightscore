@@ -327,9 +327,15 @@ function buildSingleOptionSummary(params: {
     })),
   );
 
+  const evalByOccId = new Map(
+    assessment.stations
+      .filter((s) => s.occurrenceId)
+      .map((s) => [s.occurrenceId!, s]),
+  );
   const evalByIcao = new Map(assessment.stations.map((s) => [s.icao.toUpperCase(), s]));
   const legs: DepartureOptionLegSnapshot[] = navLog.legs.map((leg) => {
-    const st = evalByIcao.get(leg.to.toUpperCase());
+    const occId = navLog.occurrences[leg.index + 1]?.occurrenceId;
+    const st = (occId ? evalByOccId.get(occId) : undefined) ?? evalByIcao.get(leg.to.toUpperCase());
     return {
       legIndex: leg.index,
       from: leg.from,

@@ -23,6 +23,8 @@ export interface SavedWindyRoute {
   flightRules: 'VFR' | 'IFR';
   tasKt: number;
   gph?: number;
+  usableFuelGal?: number;
+  turnTimeMin?: number;
   savedAt: number;
 }
 
@@ -102,6 +104,8 @@ export function rememberRecentRoute(route: Omit<SavedWindyRoute, 'savedAt'>): Sa
       flightRules: route.flightRules,
       tasKt: route.tasKt,
       ...(route.gph != null ? { gph: route.gph } : {}),
+      ...(route.usableFuelGal != null ? { usableFuelGal: route.usableFuelGal } : {}),
+      ...(route.turnTimeMin != null ? { turnTimeMin: route.turnTimeMin } : {}),
       savedAt: Date.now(),
     },
     ...existing,

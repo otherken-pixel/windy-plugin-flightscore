@@ -172,6 +172,11 @@ function parseVisSm(vis: unknown): number | null {
   const s = vis.trim();
   if (!s) return null;
   if (/^P/i.test(s) || s === '10+') return 10;
+  const mixed = s.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)/);
+  if (mixed) {
+    const denom = parseInt(mixed[3], 10);
+    return denom > 0 ? parseInt(mixed[1], 10) + parseInt(mixed[2], 10) / denom : null;
+  }
   const m = s.match(/([\d.]+)\s*(?:\/\s*([\d.]+))?/);
   if (!m) return null;
   return m[2] ? parseInt(m[1], 10) / parseInt(m[2], 10) : parseFloat(m[1]);

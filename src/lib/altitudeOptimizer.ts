@@ -61,18 +61,24 @@ export function uvToWindDirSpeedKt(uMs: number, vMs: number): { dirDeg: number; 
   return { dirDeg: dirDeg === 0 ? 360 : dirDeg, speedKt };
 }
 
-/** Evaluate groundspeed, ETE, and optional fuel burn (+ 45-min reserve) for each altitude. */
+/** Evaluate groundspeed, ETE, and optional fuel burn (+ legal VFR 30m / IFR 45m reserve) for each altitude. */
 export function computeAltitudeOptions(params: {
   samples: WindVectorSample[];
   trueCourseDeg: number;
   routeDistNm: number;
   tasKt: number;
   gph?: number | null;
+  flightRules?: 'VFR' | 'IFR';
+  /** Optional minimum safe altitude (ft MSL, e.g. max terrain + 2,000 ft) for `isFastest` star eligibility. */
+  minSafeAltFt?: number | null;
 }): AltitudeOptionRow[] {
-  const tas = Math.min(350, Math.max(55, Math.round(params.tasKt || 115)));
+  const tas = Math.min(450, Math.max(55, Math.round(params.tasKt || 115)));
   const dist = Math.max(1, params.routeDistNm);
   const gph =
     params.gph != null && Number.isFinite(params.gph) && params.gph > 0 ? params.gph : null;
+  const reserveHours = params.flightRules === 'VFR' ? 0.5 : 0.75;
+  const minSafeAlt =
+    params.minSafeAltFt != null && Number.isFinite(params.minSafeAltFt) ? params.minSafeAltFt : null;
   const rows: AltitudeOptionRow[] = [];
 
   for (const s of params.samples) {
@@ -86,7 +92,7 @@ export function computeAltitudeOptions(params: {
     const tripFuelGal = gph != null ? Math.round(((eteMinutes / 60) * gph) * 10) / 10 : null;
     const totalWithReserveGal =
       tripFuelGal != null && gph != null
-        ? Math.round((tripFuelGal + 0.75 * gph) * 10) / 10
+        ? Math.round((tripFuelGal + reserveHours * gph) * 10) / 10
         : null;
     rows.push({
       altitudeFt: s.altitudeFt,
@@ -103,11 +109,14 @@ export function computeAltitudeOptions(params: {
   }
 
   if (rows.length) {
+    const eligible =
+      minSafeAlt != null ? rows.filter((r) => r.altitudeFt >= minSafeAlt) : rows;
+    const pool = eligible.length ? eligible : rows;
     let minEte = Infinity;
-    for (const r of rows) {
+    for (const r of pool) {
       if (r.eteMinutes < minEte) minEte = r.eteMinutes;
     }
-    for (const r of rows) {
+    for (const r of pool) {
       if (r.eteMinutes === minEte) {
         r.isFastest = true;
         break;

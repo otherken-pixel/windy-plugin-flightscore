@@ -202,29 +202,53 @@ export function parseWindyProfileColumn(
   return { freezingLevelFt, freezingLevelStatus, cloudBaseFt, cloudTopFt };
 }
 
-/** Project corridor PIREPs within `maxOffsetNm` of the route onto along-track distance & altitude. */
+/** Project corridor PIREPs within `maxOffsetNm` of the route polyline onto along-track distance & altitude. */
 export function projectPirepsOntoProfile(
   coords: RouteCoordPoint[],
   pireps: CorridorPirep[],
   maxOffsetNm = 35,
 ): ProjectedPirep[] {
   if (coords.length < 2 || !pireps.length) return [];
-  const start = coords[0];
-  const end = coords[coords.length - 1];
-  const totalNm = haversineNm(start.lat, start.lon, end.lat, end.lon);
-  if (totalNm <= 0) return [];
+
+  const segLens: number[] = [];
+  const cumDist: number[] = [0];
+  let totalRouteNm = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const segNm = haversineNm(coords[i].lat, coords[i].lon, coords[i + 1].lat, coords[i + 1].lon);
+    segLens.push(segNm);
+    totalRouteNm += segNm;
+    cumDist.push(totalRouteNm);
+  }
+  if (totalRouteNm <= 0) return [];
 
   const projected: ProjectedPirep[] = [];
   for (const p of pireps) {
     if (p.altFt == null || !Number.isFinite(p.altFt)) continue;
-    const dStart = haversineNm(start.lat, start.lon, p.lat, p.lon);
-    const dEnd = haversineNm(end.lat, end.lon, p.lat, p.lon);
-    // Law of cosines projection along start→end chord.
-    const alongNm = (dStart * dStart + totalNm * totalNm - dEnd * dEnd) / (2 * totalNm);
-    if (alongNm < -10 || alongNm > totalNm + 10) continue;
-    const perpSq = Math.max(0, dStart * dStart - alongNm * alongNm);
-    const offsetNm = Math.sqrt(perpSq);
-    if (offsetNm > maxOffsetNm) continue;
+    let bestOffsetNm = Infinity;
+    let bestAlongNm = 0;
+
+    for (let i = 0; i < coords.length - 1; i++) {
+      const segNm = segLens[i];
+      if (segNm <= 0.01) continue;
+      const a = coords[i];
+      const b = coords[i + 1];
+      const dA = haversineNm(a.lat, a.lon, p.lat, p.lon);
+      const dB = haversineNm(b.lat, b.lon, p.lat, p.lon);
+      const rawAlong = (dA * dA + segNm * segNm - dB * dB) / (2 * segNm);
+      const clampedAlong = Math.min(segNm, Math.max(0, rawAlong));
+      const offsetNm =
+        rawAlong < 0
+          ? dA
+          : rawAlong > segNm
+            ? dB
+            : Math.sqrt(Math.max(0, dA * dA - rawAlong * rawAlong));
+      if (offsetNm < bestOffsetNm) {
+        bestOffsetNm = offsetNm;
+        bestAlongNm = cumDist[i] + clampedAlong;
+      }
+    }
+
+    if (bestOffsetNm > maxOffsetNm) continue;
 
     const kind: ProjectedPirep['kind'] = p.icing
       ? 'icing'
@@ -237,7 +261,7 @@ export function projectPirepsOntoProfile(
         ? `TB ${p.turbulence}`
         : `FL${String(Math.round(p.altFt / 100)).padStart(3, '0')}`;
     projected.push({
-      distNm: Math.round(Math.min(totalNm, Math.max(0, alongNm))),
+      distNm: Math.round(Math.min(totalRouteNm, Math.max(0, bestAlongNm))),
       altFt: p.altFt,
       label,
       kind,

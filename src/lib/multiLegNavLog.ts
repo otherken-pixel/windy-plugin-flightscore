@@ -187,6 +187,7 @@ export function buildMultiLegNavLog(params: {
   tasKt: number;
   gph: number;
   usableFuelGal?: number | null;
+  flightRules?: 'VFR' | 'IFR';
   turnTimeMin?: number;
   stopEntries?: readonly RouteStopEntry[];
   overnightStops?: string[];
@@ -231,7 +232,8 @@ export function buildMultiLegNavLog(params: {
       : null;
   const overnightSet = new Set((params.overnightStops ?? []).map((s) => s.toUpperCase()));
   const flyOverSet = new Set((params.flyOverStops ?? []).map((s) => s.toUpperCase()));
-  const reserveGal = Math.round(gph * 0.75 * 10) / 10;
+  const reserveHours = params.flightRules === 'VFR' ? 0.5 : 0.75;
+  const reserveGal = Math.round(gph * reserveHours * 10) / 10;
 
   // Map intermediate stop entries by code queue so waypoint identity & type follow the stop cleanly.
   const stopQueueByCode = new Map<string, RouteStopEntry[]>();
@@ -329,7 +331,7 @@ export function buildMultiLegNavLog(params: {
     const exceedsFuelRange = usableFuel != null && totalRequiredGal > usableFuel;
     const fuelAdequacyStatus: FuelAdequacyStatus = exceedsFuelRange
       ? 'warning'
-      : tankSegmentHasNoWind
+      : usableFuel == null || tankSegmentHasNoWind
         ? 'unverified'
         : 'adequate';
 

@@ -259,14 +259,14 @@
   let cruiseAltFt = urlPrefill?.cruiseAltFt ?? initialRoute?.cruiseAltFt ?? 6500;
   let tasKt = initialRoute?.tasKt ?? 115;
   let gph = initialRoute?.gph ?? 13.5;
-  let usableFuelGal = 60;
-  let turnTimeMin = 45;
+  let usableFuelGal = initialRoute?.usableFuelGal ?? 60;
+  let turnTimeMin = initialRoute?.turnTimeMin ?? DEFAULT_FUEL_TURNAROUND_MIN;
   let stopEntries: RouteStopEntry[] =
     urlPrefill?.stops != null
-      ? parseStopCodes(urlPrefill.stops).map((code) => ({
+      ? parseStopCodes(urlPrefill.stops).slice(0, 6).map((code) => ({
           id: createStopId(code),
           code,
-          type: 'fuel-stop',
+          type: 'fly-over',
         }))
       : initialRoute
         ? restoreStopEntriesFromRoute(initialRoute)
@@ -410,7 +410,7 @@
   let windOptSearchWidth: WindSearchWidth = 'standard';
   let windOptWidthTouched = false;
   let windOptSnapMode: WindSnapMode = 'fixes';
-  let windOptTurnaroundMin = DEFAULT_FUEL_TURNAROUND_MIN;
+  let windOptTurnaroundMin = turnTimeMin;
   let windOptFuelPriority: FuelStopPriority = 'fastest';
   let windOptSelectedMode: 'cruise' | 'alt-direct' | 'overall' = 'cruise';
   let windOptLayers: WindyLeafletLayer[] = [];
@@ -532,7 +532,7 @@
 
   $: pendingRouteCodes = [
     depInput.trim().toUpperCase(),
-    ...parseStopCodes(stopsInput),
+    ...parseStopsList(),
     destInput.trim().toUpperCase(),
   ].filter(Boolean);
   $: pendingRouteKey = pendingRouteCodes.join('>');
@@ -1035,9 +1035,16 @@
 
   function handleSelectWindTurnaround(mins: number): void {
     windOptTurnaroundMin = mins;
-    if (!windOptResult) return;
+    turnTimeMin = mins;
+    if (!windOptResult) {
+      recomputeAssessment(false);
+      return;
+    }
     windOptResult = recalculateWindResultTurnaround(windOptResult, mins);
-    if (!windOptFuelPlan) return;
+    if (!windOptFuelPlan) {
+      recomputeAssessment(false);
+      return;
+    }
     const cand = getActiveWindOptCandidate(windOptResult, windOptSelectedMode);
     const coords = currentRouteCoords();
     if (!cand || coords.length < 2) return;
@@ -1056,6 +1063,7 @@
       priority: windOptFuelPriority,
       stopSlots: windOptFuelPlan.stops,
     });
+    recomputeAssessment(false);
   }
 
   async function snapWindTurnPoints(
@@ -1310,6 +1318,11 @@
         provenance: 'wind-optimal-fuel-stop',
       }));
       stopsInput = stopEntries.map((e) => e.code).join(', ');
+    } else if (stopEntries.length > 0) {
+      // Applying a nonstop wind-optimal route replaces prior intermediate airport stops so the
+      // route does not zigzag through old stops.
+      stopEntries = [];
+      stopsInput = '';
     }
 
     if (cand.turnPoints.length > 0) {
@@ -1438,12 +1451,28 @@
     }
 
     // 2. Dashed route-ahead polyline & distinct labeled PREVIEW marker during Look Ahead (LF-02)
-    if (liveState.displayMode === 'preview' && liveLookAheadPoint) {
-      const coords = currentRouteCoords();
+    // Compute look-ahead synchronously so map rendering never lags Svelte's async reactive flush.
+    const liveCoordsNow = weatherData ? currentRouteCoords() : [];
+    const activeLookAheadPt =
+      liveState.displayMode === 'preview' && liveCoordsNow.length >= 2
+        ? computeAnchoredLookAhead({
+            coords: liveCoordsNow,
+            navLog,
+            stopEntries,
+            anchorEpochMs: liveState.previewAnchorFix?.fixTimestampMs ?? liveNowMs,
+            anchorProgress01: liveState.previewAnchorProgress01,
+            previewProgress01: liveState.previewProgress01,
+            plannedTasKt: tasKt,
+            sustainedGroundspeedKt: liveState.previewAnchorFix?.speedKt ?? null,
+            includeBeyondLanding: liveState.previewIncludeBeyondLanding,
+          })
+        : null;
+    if (liveState.displayMode === 'preview' && activeLookAheadPt) {
+      const coords = liveCoordsNow;
       if (coords.length >= 2 && typeof L.polyline === 'function') {
         const aheadPts: [number, number][] = [];
-        const startIdx = Math.min(coords.length - 1, liveLookAheadPoint.legIndex + 1);
-        aheadPts.push([liveLookAheadPoint.lat, liveLookAheadPoint.lon]);
+        const startIdx = Math.min(coords.length - 1, activeLookAheadPt.legIndex + 1);
+        aheadPts.push([activeLookAheadPt.lat, activeLookAheadPt.lon]);
         for (let i = startIdx; i < coords.length; i++) {
           aheadPts.push([coords[i].lat, coords[i].lon]);
         }
@@ -1458,14 +1487,14 @@
         }
       }
       if (typeof L.divIcon === 'function' && typeof L.marker === 'function') {
-        const hhmm = liveLookAheadPoint.estimatedIso.slice(11, 16);
+        const hhmm = activeLookAheadPt.estimatedIso.slice(11, 16);
         const previewIcon = L.divIcon({
           className: 'fs-live-prev-wrap',
           html: `<div style="display:flex;flex-direction:column;align-items:center;gap:2px;"><div style="width:24px;height:24px;border-radius:999px;background:#facc15;border:2px dashed #0f172a;display:flex;align-items:center;justify-content:center;box-shadow:0 0 10px rgba(250,204,21,0.85);"><span style="font-size:12px;color:#0f172a;font-weight:900;">◎</span></div><span style="background:#0f172a;color:#facc15;font-size:9px;font-weight:800;padding:1px 4px;border-radius:4px;border:1px solid #facc15;white-space:nowrap;">PREVIEW ${hhmm}Z</span></div>`,
           iconSize: [72, 42],
           iconAnchor: [36, 12],
         });
-        livePreviewMarker = L.marker([liveLookAheadPoint.lat, liveLookAheadPoint.lon], {
+        livePreviewMarker = L.marker([activeLookAheadPt.lat, activeLookAheadPt.lon], {
           icon: previewIcon,
           zIndexOffset: 2300,
         });
@@ -2306,6 +2335,7 @@
       stopsInput = stops.join(', ');
     }
     selectedAsc = null;
+    selectedFuelAirport = null;
     void refreshWeather();
   }
 
@@ -2360,6 +2390,7 @@
           tasKt,
           gph,
           usableFuelGal,
+          flightRules,
           turnTimeMin,
           stopEntries,
           legWinds,
@@ -2434,10 +2465,9 @@
     const baseStartMs = activeLeg ? activeLeg.depEpochMs : targetMs;
 
     try {
-      // Sample vertical profile points + per-leg midpoints so partial coverage stays leg-scoped.
-      const legsToEvaluate = activeLeg
-        ? [activeLeg]
-        : (navLog?.legs ?? []);
+      // Always evaluate ALL route legs so non-focused legs never get stuck in 'loading'
+      // and Departure Comparison retains full corridor wind coverage.
+      const legsToEvaluate = navLog?.legs ?? [];
       const [results, legMidForecasts] = await Promise.all([
         Promise.all(
           points.map(async (pt) => {
@@ -2509,20 +2539,33 @@
       }));
 
       const samples = results.map((r) => r.sample);
+      const startPt = profileCoords[0];
+      const endPt = profileCoords[profileCoords.length - 1];
+      const chordNm = haversineNm(startPt.lat, startPt.lon, endPt.lat, endPt.lon);
+      // On round-trips (start === end), fall back to the first outbound leg's course rather than 0°N.
+      const courseEndPt =
+        chordNm < 1 && profileCoords.length > 2 ? profileCoords[1] : endPt;
       const courseDeg = computeTrueCourseDeg(
-        profileCoords[0].lat,
-        profileCoords[0].lon,
-        profileCoords[profileCoords.length - 1].lat,
-        profileCoords[profileCoords.length - 1].lon,
+        startPt.lat,
+        startPt.lon,
+        courseEndPt.lat,
+        courseEndPt.lon,
       );
-      const midLat = (profileCoords[0].lat + profileCoords[profileCoords.length - 1].lat) / 2;
-      const midLon = (profileCoords[0].lon + profileCoords[profileCoords.length - 1].lon) / 2;
+      const midLat = (startPt.lat + courseEndPt.lat) / 2;
+      const midLon = (startPt.lon + courseEndPt.lon) / 2;
       const magCourse = trueToMagneticCourseDeg(courseDeg, midLat, midLon);
       activeMagCourseDeg = magCourse;
       const faaLadder = buildFaaCruiseLadder(flightRules, magCourse);
       const ladderWithCruise = faaLadder.includes(cruiseAltFt)
         ? faaLadder
         : [...faaLadder, cruiseAltFt].sort((a, b) => a - b);
+
+      const maxSampledTerrainFt = samples.reduce<number | null>((acc, s) => {
+        if (s.terrainFt == null || !Number.isFinite(s.terrainFt)) return acc;
+        return acc == null ? s.terrainFt : Math.max(acc, s.terrainFt);
+      }, null);
+      const minSafeAltFt =
+        maxSampledTerrainFt != null ? Math.ceil((maxSampledTerrainFt + 2000) / 1000) * 1000 : null;
 
       const routePointForecasts = results.map((r) => ({
         forecastData: r.fcst,
@@ -2539,12 +2582,14 @@
             routeDistNm: sampledTotalNm || 50,
             tasKt,
             gph,
+            flightRules,
+            minSafeAltFt,
           })
         : [];
 
       // Apply leg-scoped wind state: valid calm (0 kt) stays valid; missing/empty stays 'unavailable'.
       if (navLog && navLog.legs.length > 0) {
-        const nextWinds: Record<number, LegWindState> = activeLeg ? { ...legWinds } : {};
+        const nextWinds: Record<number, LegWindState> = {};
         for (const item of legMidForecasts) {
           const perLegSamples = extractRouteAveragedWinds(
             [{ forecastData: item.fcst, targetEpochMs: item.legMidMs }],
@@ -2578,6 +2623,7 @@
           tasKt,
           gph,
           usableFuelGal,
+          flightRules,
           turnTimeMin,
           stopEntries,
           legWinds,
@@ -2647,6 +2693,7 @@
             tasKt,
             gph,
             usableFuelGal,
+            flightRules,
             turnTimeMin,
             stopEntries,
             legWinds,
@@ -2719,6 +2766,7 @@
       tasKt,
       gph,
       usableFuelGal,
+      flightRules,
       turnTimeMin,
       stopEntries,
       legWinds,
@@ -2832,6 +2880,8 @@
         flightRules,
         tasKt,
         gph,
+        usableFuelGal,
+        turnTimeMin,
       });
 
       const coords = currentRouteCoords();
@@ -3015,12 +3065,26 @@
     copy.splice(nextIdx, 0, moved);
     stopEntries = copy;
     stopsInput = stopEntries.map((e) => e.code).join(', ');
+    customWaypoints = customWaypoints.map((cw) => ({
+      ...cw,
+      afterIcaoIndex: Math.min(cw.afterIcaoIndex, stopEntries.length),
+    }));
     recomputeAssessment(false);
   }
 
   function handleRemoveStop(stopId: string): void {
+    const removedIdx = stopEntries.findIndex((e) => e.id === stopId);
     stopEntries = stopEntries.filter((e) => e.id !== stopId);
     stopsInput = stopEntries.map((e) => e.code).join(', ');
+    if (removedIdx >= 0) {
+      customWaypoints = customWaypoints.map((cw) => ({
+        ...cw,
+        afterIcaoIndex:
+          cw.afterIcaoIndex > removedIdx
+            ? Math.max(0, cw.afterIcaoIndex - 1)
+            : Math.min(cw.afterIcaoIndex, stopEntries.length),
+      }));
+    }
     recomputeAssessment(false);
   }
 
@@ -3078,7 +3142,7 @@
         sourceId: hit.id,
         provenance: hit.source,
       };
-      stopEntries = [...syncStopEntriesFromInput('fly-over'), nextEntry];
+      stopEntries = [...syncStopEntriesFromInput('fly-over'), nextEntry].slice(0, 6);
       stopsInput = stopEntries.map((e) => e.code).join(', ');
     } else {
       const afterIdx = parseStopCodes(stopsInput).length;
@@ -3127,8 +3191,18 @@
     const prevDep = depInput;
     depInput = destInput;
     destInput = prevDep;
-    stopEntries = [...syncStopEntriesFromInput()].reverse();
+    const prevStops = syncStopEntriesFromInput();
+    const nStops = prevStops.length;
+    stopEntries = [...prevStops].reverse();
     stopsInput = stopEntries.map((e) => e.code).join(', ');
+    if (customWaypoints.length > 0) {
+      customWaypoints = [...customWaypoints]
+        .reverse()
+        .map((cw) => ({
+          ...cw,
+          afterIcaoIndex: Math.max(0, Math.min(nStops, nStops - cw.afterIcaoIndex)),
+        }));
+    }
     if (weatherData) void refreshWeather();
   }
 
@@ -3360,6 +3434,11 @@
     flightRules = r.flightRules;
     tasKt = r.tasKt || 115;
     if (r.gph != null) gph = r.gph;
+    if (r.usableFuelGal != null) usableFuelGal = r.usableFuelGal;
+    if (r.turnTimeMin != null) {
+      turnTimeMin = r.turnTimeMin;
+      windOptTurnaroundMin = r.turnTimeMin;
+    }
     void refreshWeather();
   }
 
@@ -3377,7 +3456,17 @@
     const fracX = Math.min(1, Math.max(0, (xSvg - PAD_L) / (SVG_W - PAD_L - PAD_R)));
     const fracY = Math.min(1, Math.max(0, (SVG_H - PAD_B - ySvg) / (SVG_H - PAD_T - PAD_B)));
     const clickedAltFt = Math.round((fracY * verticalProfile.maxAltFt) / 500) * 500;
-    const coords = currentRouteCoords();
+    const allCoords = currentRouteCoords();
+    const activeLeg =
+      focusedLegIndex != null && navLog?.legs[focusedLegIndex]
+        ? navLog.legs[focusedLegIndex]
+        : null;
+    const coords = activeLeg
+      ? [
+          { icao: activeLeg.from, lat: activeLeg.fromLat, lon: activeLeg.fromLon },
+          { icao: activeLeg.to, lat: activeLeg.toLat, lon: activeLeg.toLon },
+        ]
+      : allCoords;
     const etdIso = currentEtdIso();
     const step = buildFlightSimStep({
       coords,
@@ -3453,7 +3542,8 @@
       navLog?.totalFlightMin || Math.round((totalDistNm / Math.max(55, tasKt)) * 60),
     );
     const deltaPct = (deltaMin / totalMin) * 100;
-    const nextPct = Math.max(0, Math.min(100, Math.round((simProgressPct + deltaPct) / 5) * 5));
+    const minStep = deltaMin >= 0 ? Math.max(1, Math.round(deltaPct)) : Math.min(-1, Math.round(deltaPct));
+    const nextPct = Math.max(0, Math.min(100, Math.round(simProgressPct + minStep)));
     simPlaying = false;
     playback.scrubTo(nextPct, (pct) => updateSimAtProgress(pct));
   }
@@ -3493,6 +3583,8 @@
       if (res.route.dep) depInput = res.route.dep;
       if (res.route.arr) destInput = res.route.arr;
       stopsInput = '';
+      stopEntries = [];
+      customWaypoints = [];
       if (res.route.date) {
         const parsed = Date.parse(res.route.date);
         if (Number.isFinite(parsed)) {
@@ -3866,6 +3958,7 @@
       tasKt,
       gph,
       usableFuelGal,
+      flightRules,
       turnTimeMin,
       stopEntries,
       cruiseAltFt,
@@ -4852,7 +4945,13 @@
             min="0"
             max="240"
             bind:value={turnTimeMin}
-            on:change={() => recomputeAssessment(false)}
+            on:change={() => {
+              windOptTurnaroundMin = turnTimeMin;
+              if (windOptResult) {
+                windOptResult = recalculateWindResultTurnaround(windOptResult, turnTimeMin);
+              }
+              recomputeAssessment(false);
+            }}
           />
         </div>
       </div>
@@ -5719,9 +5818,9 @@
               on:click={() => handleSelectModel(m.product)}
             >
               <span class="fs-alt-ft">{m.label}</span>
-              <span class="fs-mono">{m.windSpeedKt != null ? `${String(m.windDirDeg ?? 0).padStart(3, '0')}°/${m.windSpeedKt}kt` : '—'}</span>
+              <span class="fs-mono">{m.windSpeedKt != null ? `${m.windDirDeg != null ? `${String(m.windDirDeg).padStart(3, '0')}°` : '---°'}/${m.windSpeedKt}kt` : '—'}</span>
               <span class="fs-mono">{m.cloudBaseFt != null ? `CB ${m.cloudBaseFt}ft` : 'CB —'}</span>
-              <span class="fs-mono">{m.precipMm != null ? `${m.precipMm}mm` : '0mm'}</span>
+              <span class="fs-mono">{m.precipMm != null ? `${m.precipMm}mm` : '—'}</span>
             </button>
           {/each}
         </div>
@@ -5758,7 +5857,7 @@
                 type="button"
                 class="fs-alt-row"
                 class:fs-alt-row--active={row.altitudeFt === cruiseAltFt}
-                title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With 45m reserve: ${row.totalWithReserveGal} gal` : ''}
+                title={row.totalWithReserveGal != null ? `Trip ${row.tripFuelGal} gal · With ${flightRules === 'VFR' ? '30m' : '45m'} reserve: ${row.totalWithReserveGal} gal` : ''}
                 on:click={() => handleSelectAltitudeRow(row)}
               >
                 <span class="fs-mono fs-alt-ft">{formatFlightLevelOrFt(row.altitudeFt)}</span>
@@ -5774,7 +5873,7 @@
               </button>
             {/each}
           </div>
-          <p class="fs-note">Fuel shows trip burn; hover row for +45m reserve total.</p>
+          <p class="fs-note">Fuel shows trip burn; hover row for +{flightRules === 'VFR' ? '30m' : '45m'} reserve total.</p>
         {/if}
       {/if}
     </div>
@@ -6662,6 +6761,14 @@
           <input id="fs-vfr-vis" class="fs-input fs-mono" type="number" step="0.5" bind:value={minimums.vfrVisibilitySm} on:change={handleMinimumsChange} />
         </div>
         <div>
+          <label class="fs-label" for="fs-ifr-ceil">IFR Ceiling (ft)</label>
+          <input id="fs-ifr-ceil" class="fs-input fs-mono" type="number" step="100" bind:value={minimums.ifrCeilingFt} on:change={handleMinimumsChange} />
+        </div>
+        <div>
+          <label class="fs-label" for="fs-ifr-vis">IFR Vis (SM)</label>
+          <input id="fs-ifr-vis" class="fs-input fs-mono" type="number" step="0.5" bind:value={minimums.ifrVisibilitySm} on:change={handleMinimumsChange} />
+        </div>
+        <div>
           <label class="fs-label" for="fs-xwind">Max Crosswind (kt)</label>
           <input id="fs-xwind" class="fs-input fs-mono" type="number" step="1" bind:value={minimums.maxCrosswindKt} on:change={handleMinimumsChange} />
         </div>
@@ -6700,7 +6807,7 @@
                 etdIso: currentEtdIso(),
                 totalDistNm,
                 assessment,
-                flightScoreUrl: deepLinkHref,
+                flightScoreUrl: handoffPreview.url,
               }),
               'preflight summary',
             )}

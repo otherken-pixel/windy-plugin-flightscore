@@ -104,6 +104,20 @@ export function compareModelSnapshots(models: ModelSnapshot[]): ModelAgreementSu
     if (maxW - minW >= 10) {
       reasons.push(`Wind spread ${maxW - minW} kt (${minW}–${maxW} kt)`);
     }
+    const briskWithDir = winds.filter((m) => m.windSpeedKt! >= 8 && m.windDirDeg != null);
+    if (briskWithDir.length >= 2) {
+      let maxAngleDiff = 0;
+      for (let i = 0; i < briskWithDir.length; i++) {
+        for (let j = i + 1; j < briskWithDir.length; j++) {
+          const raw = Math.abs(briskWithDir[i].windDirDeg! - briskWithDir[j].windDirDeg!) % 360;
+          const diff = raw > 180 ? 360 - raw : raw;
+          if (diff > maxAngleDiff) maxAngleDiff = diff;
+        }
+      }
+      if (maxAngleDiff >= 60) {
+        reasons.push(`Wind direction spread ${Math.round(maxAngleDiff)}°`);
+      }
+    }
   }
 
   const bases = models.filter((m) => m.cloudBaseFt != null);

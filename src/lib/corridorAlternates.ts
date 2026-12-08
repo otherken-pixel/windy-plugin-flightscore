@@ -2,7 +2,7 @@
  * Filters corridor airports for VFR bailout / alternate suitability against local personal minimums.
  */
 
-import { deriveFlightCategory, type FlightCategory } from './scoring';
+import { deriveFlightCategory, type FlightCategory } from '@flightscore/scoring-core';
 import type { CorridorAlternateCandidate } from './flightScoreApi';
 import type { LocalPersonalMinimums } from './personalMinimums';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';
@@ -25,9 +25,30 @@ function parseVisSm(vis: unknown): number | null {
   if (typeof vis !== 'string') return null;
   const s = vis.trim();
   if (/^P/i.test(s) || s === '10+') return 10;
+  const mixed = s.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)/);
+  if (mixed) {
+    const denom = parseInt(mixed[3], 10);
+    return denom > 0 ? parseInt(mixed[1], 10) + parseInt(mixed[2], 10) / denom : null;
+  }
   const m = s.match(/([\d.]+)\s*(?:\/\s*([\d.]+))?/);
   if (!m) return null;
   return m[2] ? parseInt(m[1], 10) / parseInt(m[2], 10) : parseFloat(m[1]);
+}
+
+function pointToSegmentDistNm(
+  lat: number,
+  lon: number,
+  a: RouteCoordPoint,
+  b: RouteCoordPoint,
+): number {
+  const segNm = haversineNm(a.lat, a.lon, b.lat, b.lon);
+  const dA = haversineNm(a.lat, a.lon, lat, lon);
+  if (segNm <= 0.01) return dA;
+  const dB = haversineNm(b.lat, b.lon, lat, lon);
+  const along = (dA * dA + segNm * segNm - dB * dB) / (2 * segNm);
+  if (along <= 0) return dA;
+  if (along >= segNm) return dB;
+  return Math.sqrt(Math.max(0, dA * dA - along * along));
 }
 
 function parseCeilingFt(sky: unknown): number | null {
@@ -83,9 +104,21 @@ export function selectVfrBailoutAlternates(params: {
     );
 
     let minDist = Infinity;
-    for (const pt of params.routeCoords) {
-      const d = haversineNm(pt.lat, pt.lon, item.airport.lat, item.airport.lon);
-      if (d < minDist) minDist = d;
+    if (params.routeCoords.length >= 2) {
+      for (let i = 0; i < params.routeCoords.length - 1; i++) {
+        const d = pointToSegmentDistNm(
+          item.airport.lat,
+          item.airport.lon,
+          params.routeCoords[i],
+          params.routeCoords[i + 1],
+        );
+        if (d < minDist) minDist = d;
+      }
+    } else {
+      for (const pt of params.routeCoords) {
+        const d = haversineNm(pt.lat, pt.lon, item.airport.lat, item.airport.lon);
+        if (d < minDist) minDist = d;
+      }
     }
 
     out.push({

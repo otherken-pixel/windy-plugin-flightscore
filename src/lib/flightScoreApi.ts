@@ -324,7 +324,10 @@ export function buildFlightScoreDeepLink(params: {
       if (i < allStops.length) {
         const entryType = params.stopEntries?.[i]?.type;
         const typeSuffix =
-          entryType === 'fly-over' || entryType === 'fuel-stop' || entryType === 'overnight'
+          entryType === 'fly-over' ||
+          entryType === 'landing' ||
+          entryType === 'fuel-stop' ||
+          entryType === 'overnight'
             ? `:${entryType}`
             : '';
         tokens.push(`${allStops[i]}${typeSuffix}`);

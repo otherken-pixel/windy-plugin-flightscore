@@ -18,10 +18,16 @@ export interface CirrusAscCenter {
   name: string;
   city: string;
   state: string;
+  country?: string;
   lat: number;
   lon: number;
   tier: 'factory' | 'platinum' | 'asc' | 'user';
   visionJet?: boolean;
+  phone?: string;
+  email?: string;
+  website?: string;
+  address?: string;
+  services?: readonly string[];
   notes?: string | null;
   source?: 'directory' | 'flightscore';
   distanceFromRouteNm?: number;
@@ -66,7 +72,7 @@ export async function fetchCirrusAscDirectory(
   apiUrl = DEFAULT_WINDY_API_URL,
 ): Promise<CirrusAscDirectoryResponse> {
   if (cachedAscDirectory) return cachedAscDirectory;
-  const res = await fetch(`${apiUrl}?action=cirrus-ascs`, {
+  const res = await fetch(`${apiUrl}?action=cirrus-ascs&v=2`, {
     method: 'GET',
     credentials: 'omit',
   });

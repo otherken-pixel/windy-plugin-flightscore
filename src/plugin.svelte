@@ -6411,6 +6411,31 @@
               {selectedAsc.city || selectedAsc.state ? ' · ' : ''}{selectedAsc.distanceFromRouteNm} NM off route
             {/if}
           </p>
+          {#if selectedAsc.phone || selectedAsc.website}
+            <p class="fs-note">
+              {#if selectedAsc.phone}
+                <a class="fs-link-btn" href={`tel:${selectedAsc.phone.replace(/[^+\d]/g, '')}`}>
+                  {selectedAsc.phone}
+                </a>
+              {/if}
+              {#if selectedAsc.phone && selectedAsc.website}
+                {' · '}
+              {/if}
+              {#if selectedAsc.website}
+                <a
+                  class="fs-link-btn"
+                  href={selectedAsc.website}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Website ↗
+                </a>
+              {/if}
+            </p>
+          {/if}
+          {#if selectedAsc.services && selectedAsc.services.length > 0}
+            <p class="fs-note">{selectedAsc.services.slice(0, 6).join(' · ')}</p>
+          {/if}
           {#if selectedAsc.notes}
             <p class="fs-note">{selectedAsc.notes}</p>
           {/if}

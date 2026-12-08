@@ -6,7 +6,12 @@ import {
   computeRefuelTargetZones,
   rankFuelStopCandidates,
 } from '../fuelStopPlanner';
-import { buildCorridorWindGrid, solveWindOptimalRoute } from '../windRouteOptimizer';
+import {
+  buildCandidateWindAlts,
+  buildCorridorWindGrid,
+  recalculateWindResultTurnaround,
+  solveWindOptimalRoute,
+} from '../windRouteOptimizer';
 import type { AirportSearchHit } from '../flightScoreApi';
 import type { WindyStationFuel } from '../cirrusAndFuel';
 
@@ -227,5 +232,60 @@ describe('fuelStopPlanner', () => {
     expect(plan.allLegsWithinReserve).toBe(true);
     expect(plan.estimatedFuelCostDollars).toBeGreaterThan(900);
     expect(plan.totalTripMin).toBe(413 + cheapest[0].detourMin + 35);
+  });
+
+  it('enforces terrain safety floor in buildCandidateWindAlts and keeps turnaround recalculation in lockstep', () => {
+    // Crossing 9,500 ft mountains -> 12,000 ft terrain floor: must never suggest 4,000..10,000 ft
+    const safeAlts = buildCandidateWindAlts(14000, 'IFR', 12000);
+    expect(safeAlts.every((alt) => alt >= 12000)).toBe(true);
+    expect(safeAlts).toContain(12000);
+    expect(safeAlts).toContain(14000);
+    expect(safeAlts).not.toContain(10000);
+
+    // Recalculate turnaround from 35m -> 60m updates direct & all candidates consistently
+    const dep = { icao: 'KCHO', lat: 38.1386, lon: -78.4529 };
+    const dest = { icao: 'MMCN', lat: 27.3926, lon: -109.8331 };
+    const grid = buildCorridorWindGrid({
+      dep,
+      dest,
+      etdEpochMs: 1_750_000_000_000,
+      tasKt: 310,
+      searchWidth: 'jet-stream',
+    });
+    const samplesByNodeId: Record<string, { windByAltFt: Record<number, { windDirDeg: number; windSpeedKt: number } | null> }> = {};
+    for (const node of grid.allNodes) {
+      samplesByNodeId[node.id] = {
+        windByAltFt: {
+          30000: { windDirDeg: 257, windSpeedKt: 95 },
+          18000: { windDirDeg: 257, windSpeedKt: 40 },
+        },
+      };
+    }
+    const solved35 = solveWindOptimalRoute({
+      dep,
+      dest,
+      etdEpochMs: 1_750_000_000_000,
+      cruiseAltFt: 30000,
+      flightRules: 'IFR',
+      tasKt: 310,
+      gph: 65,
+      usableFuelGal: 300,
+      fuelStopTurnaroundMin: 35,
+      modelLabel: 'ECMWF',
+      searchWidth: grid.searchWidth,
+      maxOffsetNm: grid.maxOffsetNm,
+      slices: grid.slices,
+      samplesByNodeId,
+      candidateAltsFt: [18000, 30000],
+    });
+    const solved60 = recalculateWindResultTurnaround(solved35, 60);
+    // Direct has 2 stops -> +50m more ground time at 60m vs 35m
+    expect(solved60.direct.groundTurnaroundMin).toBe(120);
+    expect(solved60.direct.totalTripMin).toBe(solved35.direct.totalTripMin + 50);
+    // Best Altitude Direct (FL180) has 1 stop -> +25m more ground time, so saves +25m more total!
+    expect(solved60.bestAltitudeDirect!.groundTurnaroundMin).toBe(60);
+    expect(solved60.bestAltitudeDirect!.totalTimeSavedMin).toBe(
+      solved35.bestAltitudeDirect!.totalTimeSavedMin + 25,
+    );
   });
 });

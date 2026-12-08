@@ -235,10 +235,20 @@ export function buildCorridorWindGrid(opts: {
 /**
  * Build candidate legal FAA altitudes (same parity) spanning below and above `cruiseAltFt`
  * so the optimizer can also find dropping under a jet stream core (e.g. FL300 -> FL180/FL220/FL260).
+ * Respects `minSafeAltFt` (e.g. max route terrain + 2,000 ft) so terrain-conflicting altitudes
+ * are never recommended.
  */
-export function buildCandidateWindAlts(cruiseAltFt: number, flightRules: 'VFR' | 'IFR'): number[] {
+export function buildCandidateWindAlts(
+  cruiseAltFt: number,
+  flightRules: 'VFR' | 'IFR',
+  minSafeAltFt?: number | null,
+): number[] {
   const maxAlt = flightRules === 'IFR' ? 31000 : 17500;
-  const minAlt = flightRules === 'IFR' ? 4000 : 3500;
+  const baseMinAlt = flightRules === 'IFR' ? 4000 : 3500;
+  const minAlt =
+    minSafeAltFt != null && Number.isFinite(minSafeAltFt)
+      ? Math.max(baseMinAlt, Math.round(minSafeAltFt))
+      : baseMinAlt;
   const offsets =
     cruiseAltFt >= 18000
       ? [-12000, -8000, -4000, -2000, 0, 2000]
@@ -251,6 +261,41 @@ export function buildCandidateWindAlts(cruiseAltFt: number, flightRules: 'VFR' |
     }
   }
   return [...new Set(cands)].sort((a, b) => a - b);
+}
+
+/**
+ * Recompute ground turnaround, total door-to-door time, and total time savings across
+ * a solved `WindRouteOptimizationResult` when the pilot changes turnaround minutes.
+ */
+export function recalculateWindResultTurnaround(
+  result: WindRouteOptimizationResult,
+  turnaroundPerStopMin: number,
+): WindRouteOptimizationResult {
+  const turnMin = Math.max(0, Math.round(turnaroundPerStopMin));
+  const directGround = result.direct.requiredFuelStops * turnMin;
+  const directTotal = result.direct.eteMin + directGround;
+  const updateCand = (cand: WindRouteCandidate | null): WindRouteCandidate | null => {
+    if (!cand) return null;
+    const ground = cand.requiredFuelStops * turnMin;
+    const total = cand.eteMin + ground;
+    return {
+      ...cand,
+      groundTurnaroundMin: ground,
+      totalTripMin: total,
+      totalTimeSavedMin: Math.max(0, directTotal - total),
+    };
+  };
+  return {
+    ...result,
+    direct: {
+      ...result.direct,
+      groundTurnaroundMin: directGround,
+      totalTripMin: directTotal,
+    },
+    bestAtCruiseAlt: updateCand(result.bestAtCruiseAlt),
+    bestAltitudeDirect: updateCand(result.bestAltitudeDirect),
+    bestOverall: updateCand(result.bestOverall),
+  };
 }
 
 function edgeMinutesAndTailwind(

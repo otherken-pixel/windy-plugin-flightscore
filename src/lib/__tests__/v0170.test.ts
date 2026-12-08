@@ -58,6 +58,7 @@ describe('v0.17.0 full-plugin audit regression suite', () => {
         icing: 'LGT',
         turbulence: null,
         rawOb: 'UA /OV CLT /FL080 /IC LGT',
+        obsTime: '2026-12-08T12:00:00Z',
       },
     ];
     const projected = projectPirepsOntoProfile(roundTrip, pireps, 35);
@@ -86,7 +87,7 @@ describe('v0.17.0 full-plugin audit regression suite', () => {
             lat: 38.45,
             lon: -84.4,
             elevFt: 900,
-            runways: [{ designator: '09/27', headingDeg: 90, lengthFt: 5000, widthFt: 100, surface: 'ASPH' }],
+            runways: [{ designator: '09/27', hdg1: 90, hdg2: 270, lengthFt: 5000, widthFt: 100, surface: 'ASPH' }],
           },
           metar: { icaoId: 'KMID', fltCat: 'VFR', visib: '10', wspd: 5, wdir: 90, sky: [] },
         },
@@ -100,7 +101,7 @@ describe('v0.17.0 full-plugin audit regression suite', () => {
             lat: 38.9,
             lon: -78.45,
             elevFt: 600,
-            runways: [{ designator: '09/27', headingDeg: 90, lengthFt: 5000, widthFt: 100, surface: 'ASPH' }],
+            runways: [{ designator: '09/27', hdg1: 90, hdg2: 270, lengthFt: 5000, widthFt: 100, surface: 'ASPH' }],
           },
           metar: { icaoId: 'KOFF', fltCat: 'VFR', visib: '10', wspd: 5, wdir: 90, sky: [] },
         },
@@ -130,6 +131,8 @@ describe('v0.17.0 full-plugin audit regression suite', () => {
           },
           metar: { icaoId: 'KORD', fltCat: 'IFR', visib: '2 1/2', sky: [{ cover: 'OVC', base: 1000 }] },
           taf: null,
+          metarUnavailableReason: null,
+          tafUnavailableReason: null,
         },
       ],
       100,
@@ -195,7 +198,7 @@ describe('v0.17.0 full-plugin audit regression suite', () => {
       dep: 'KOSH',
       dest: 'KMSN',
       stops: ['KUES'],
-      stopEntries: [{ id: 's1', code: 'KUES', type: 'landing' }],
+      stopEntries: [{ code: 'KUES', type: 'landing' }],
     });
     expect(url).toContain('KUES%3Alanding');
   });

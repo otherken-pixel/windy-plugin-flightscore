@@ -2,7 +2,7 @@
  * Filters corridor airports for VFR bailout / alternate suitability against local personal minimums.
  */
 
-import { deriveFlightCategory, type FlightCategory } from '@flightscore/scoring-core';
+import { deriveFlightCategory, type FlightCategory } from './scoring';
 import type { CorridorAlternateCandidate } from './flightScoreApi';
 import type { LocalPersonalMinimums } from './personalMinimums';
 import { haversineNm, type RouteCoordPoint } from './routeGeo';

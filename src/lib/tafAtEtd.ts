@@ -3,7 +3,7 @@
  * Fails closed (`covered: false`) when no TAF exists or ETD is outside the TAF valid window.
  */
 
-import { deriveFlightCategory, type FlightCategory } from '@flightscore/scoring-core';
+import { deriveFlightCategory, type FlightCategory } from './scoring';
 import {
   evaluateBestRunwayWind,
   type BestRunwayWindResult,

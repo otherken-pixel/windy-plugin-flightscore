@@ -319,6 +319,32 @@
 
   // Stage 0 (Gate 1) Live Flight Platform Probe + Live Flight Beta (LF-01..LF-10)
   const LIVE_BETA_FLAG_KEY = 'fs_windy_live_beta_v1';
+  const SUMMARY_STYLE_KEY = 'fs_windy_summary_style_v1';
+  type SummaryHeaderStyle = 'compact' | 'scroll' | 'pinned';
+  let summaryStyle: SummaryHeaderStyle = (() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SUMMARY_STYLE_KEY) : null;
+      if (raw === 'compact' || raw === 'scroll' || raw === 'pinned') return raw;
+    } catch {
+      /* ignore */
+    }
+    return 'compact';
+  })();
+  let summaryExpanded = false;
+  function handleSetSummaryStyle(next: SummaryHeaderStyle): void {
+    summaryStyle = next;
+    if (next !== 'compact') summaryExpanded = false;
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(SUMMARY_STYLE_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  }
+  function handleCycleSummaryStyle(): void {
+    const order: SummaryHeaderStyle[] = ['compact', 'scroll', 'pinned'];
+    const idx = order.indexOf(summaryStyle);
+    handleSetSummaryStyle(order[(idx + 1) % order.length]);
+  }
   let liveBetaEnabled = (() => {
     if (isLiveBetaFlagEnabled()) return true;
     try {
@@ -3369,8 +3395,8 @@
     </button>
   </header>
 
-  <!-- Always-visible Sticky Top Summary + 3-View Navigation -->
-  <div class="fs-sticky-chrome">
+  <!-- Scroll-with-page Summary Card (when user selects 'scroll' style) -->
+  {#if summaryStyle === 'scroll'}
     <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
       <div class="fs-section-head">
         <strong class="fs-mono fs-top-route">
@@ -3383,7 +3409,17 @@
             <span class="fs-muted">· {totalDistNm} NM</span>
           {/if}
         </strong>
-        <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
+        <div class="fs-band-pills">
+          <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
+          <button
+            type="button"
+            class="fs-link-btn"
+            title="Switch summary layout (Compact / Scroll / Pinned)"
+            on:click={handleCycleSummaryStyle}
+          >
+            Scroll ⇄
+          </button>
+        </div>
       </div>
       {#if routeInputsDirty}
         <p class="fs-note fs-warn">
@@ -3400,9 +3436,158 @@
           <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
         </div>
         {#if assessment.modelAdvisories.length}
-          <div class="fs-model-advisory" role="note" aria-label="Windy model advisory">
+          <div class="fs-model-advisory" role="note" aria-label="Windy model findings">
             <span class="fs-model-advisory-tag">
-              Model advisory ({assessment.modelAdvisories.length}) · not used for risk band
+              Windy model findings ({assessment.modelAdvisories.length})
+            </span>
+            <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+            <div class="fs-model-advisory-scroll" role="region" tabindex="0" aria-label="Model advisories">
+              <ul class="fs-model-advisory-list">
+                {#each assessment.modelAdvisories as advisory}
+                  <li class="fs-note fs-warn">{advisory}</li>
+                {/each}
+              </ul>
+            </div>
+          </div>
+        {/if}
+        {#if assessment.coverageIssues.length}
+          <p class="fs-note">Coverage: {assessment.coverageIssues[0]}</p>
+        {/if}
+      {:else if errorMsg}
+        <div class="fs-section-head">
+          <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
+          <button type="button" class="fs-chip" disabled={loading} on:click={() => void refreshWeather()}>
+            Retry
+          </button>
+        </div>
+      {/if}
+      {#if missingRouteStations.length}
+        <p class="fs-note fs-warn">Missing coords: {missingRouteStations.join(', ')} (totals withheld)</p>
+      {:else if totalDistNm > 0 && navLog && navLog.windUnavailableCount > 0}
+        <p class="fs-note fs-warn">Wind unavailable on {navLog.windUnavailableCount} leg(s) — No-wind estimate</p>
+      {:else if totalDistNm > 0 && navLog?.hasNoWindEstimate}
+        <p class="fs-note">Loading upper winds…</p>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- Always-visible Sticky Chrome (Compact / Pinned Summary + 3-View Navigation) -->
+  <div class="fs-sticky-chrome">
+    {#if summaryStyle === 'compact'}
+      <div class="fs-card fs-top-summary fs-top-summary--compact" data-band={assessment?.band ?? 'Unavailable'}>
+        <div class="fs-section-head">
+          <button
+            type="button"
+            class="fs-compact-toggle"
+            aria-expanded={summaryExpanded}
+            on:click={() => (summaryExpanded = !summaryExpanded)}
+          >
+            <strong class="fs-mono fs-top-route">
+              {#if routeInputsDirty}
+                {formatRouteDisplayLabel(loadedRouteKey.split('>'))}
+              {:else}
+                {formatRouteDisplayLabel(pendingRouteCodes)}
+              {/if}
+            </strong>
+            {#if assessment && weatherData}
+              <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+            {/if}
+            <span class="fs-muted fs-note">{summaryExpanded ? '▴' : '▾'}</span>
+          </button>
+          <button
+            type="button"
+            class="fs-link-btn"
+            title="Switch summary layout (Compact / Scroll / Pinned)"
+            on:click={handleCycleSummaryStyle}
+          >
+            Compact ⇄
+          </button>
+        </div>
+        {#if routeInputsDirty}
+          <p class="fs-note fs-warn">
+            Route changed — press Check Route Weather
+          </p>
+        {/if}
+        {#if summaryExpanded}
+          <p class="fs-mono fs-note">
+            {formatFlightLevelOrFt(cruiseAltFt)} {flightRules}{#if totalDistNm > 0 && weatherData} · {totalDistNm} NM{/if}{#if planEtdDisplay} · ETD {planEtdDisplay.combined}{/if}
+          </p>
+          {#if assessment && weatherData}
+            <div class="fs-band-pills">
+              <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
+              <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
+            </div>
+            {#if assessment.modelAdvisories.length}
+              <div class="fs-model-advisory" role="note" aria-label="Windy model findings">
+                <span class="fs-model-advisory-tag">
+                  Windy model findings ({assessment.modelAdvisories.length})
+                </span>
+                <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+                <div class="fs-model-advisory-scroll" role="region" tabindex="0" aria-label="Model advisories">
+                  <ul class="fs-model-advisory-list">
+                    {#each assessment.modelAdvisories as advisory}
+                      <li class="fs-note fs-warn">{advisory}</li>
+                    {/each}
+                  </ul>
+                </div>
+              </div>
+            {/if}
+            {#if assessment.coverageIssues.length}
+              <p class="fs-note">Coverage: {assessment.coverageIssues[0]}</p>
+            {/if}
+          {:else if errorMsg}
+            <div class="fs-section-head">
+              <p class="fs-note fs-warn">Route unavailable — {errorMsg}</p>
+              <button type="button" class="fs-chip" disabled={loading} on:click={() => void refreshWeather()}>
+                Retry
+              </button>
+            </div>
+          {/if}
+        {/if}
+      </div>
+    {:else if summaryStyle === 'pinned'}
+    <div class="fs-card fs-top-summary" data-band={assessment?.band ?? 'Unavailable'}>
+      <div class="fs-section-head">
+        <strong class="fs-mono fs-top-route">
+          {#if routeInputsDirty}
+            {formatRouteDisplayLabel(loadedRouteKey.split('>'))}
+          {:else}
+            {formatRouteDisplayLabel(pendingRouteCodes)}
+          {/if}
+          {#if totalDistNm > 0 && weatherData}
+            <span class="fs-muted">· {totalDistNm} NM</span>
+          {/if}
+        </strong>
+        <div class="fs-band-pills">
+          <span class="fs-mono fs-muted">{formatFlightLevelOrFt(cruiseAltFt)} {flightRules}</span>
+          <button
+            type="button"
+            class="fs-link-btn"
+            title="Switch summary layout (Compact / Scroll / Pinned)"
+            on:click={handleCycleSummaryStyle}
+          >
+            Pinned ⇄
+          </button>
+        </div>
+      </div>
+      {#if routeInputsDirty}
+        <p class="fs-note fs-warn">
+          Showing previous route — press Check Route Weather to load {formatRouteDisplayLabel(pendingRouteCodes)}
+        </p>
+      {/if}
+      {#if planEtdDisplay}
+        <p class="fs-mono fs-note">ETD: {planEtdDisplay.combined}</p>
+      {/if}
+      {#if assessment && weatherData}
+        <div class="fs-band-pills">
+          <span class="fs-band-pill" data-band={assessment.band}>{assessment.band}</span>
+          <span class="fs-src-pill" data-src={assessment.outlookSource}>{assessment.outlookSourceLabel}</span>
+          <span class="fs-note fs-top-limiter">{assessment.headlineLimiter}</span>
+        </div>
+        {#if assessment.modelAdvisories.length}
+          <div class="fs-model-advisory" role="note" aria-label="Windy model findings">
+            <span class="fs-model-advisory-tag">
+              Windy model findings ({assessment.modelAdvisories.length})
             </span>
             <!-- Scrollable regions must be keyboard-focusable (axe: scrollable-region-focusable). -->
             <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
@@ -3434,6 +3619,7 @@
         <p class="fs-note">Loading upper winds…</p>
       {/if}
     </div>
+    {/if}
 
     {#if weatherData && mapVsPlanSync.anyDiffers && mapVsPlanSync.summary}
       <div class="fs-mismatch-bar">
@@ -5349,8 +5535,12 @@
                 {#if st.modelOutlook.fogRisk} · Fog/low-vis risk{/if}
               </p>
               <p class="fs-note">
-                Windy {st.modelOutlook.modelLabel} @ {st.modelOutlook.validIso ? st.modelOutlook.validIso.slice(11, 16) : 'ETD'}Z (model outlook — not official METAR/TAF)
+                Windy {st.modelOutlook.modelLabel} @ {st.modelOutlook.validIso ? st.modelOutlook.validIso.slice(11, 16) : 'ETD'}Z (model forecast — no on-field TAF)
               </p>
+              {#if st.rawMetar}
+                <p class="fs-note">Current observed METAR (trend context):</p>
+                <code class="fs-raw">{st.rawMetar}</code>
+              {/if}
             {:else}
               {#if st.densityAltitude.available}
                 <p class="fs-mono fs-note" class:fs-warn={st.densityAltitude.highDensityAltitude || st.densityAltitude.icingCaution}>
@@ -5439,6 +5629,41 @@
       <li><strong>Personalized Risk &amp; AI Copilot:</strong> Scores weather, terrain, night/IFR currency, and your personal minimums together — plus route-specific AI Q&amp;A.</li>
       <li><strong>Alternates, Plates &amp; iOS/Web Sync:</strong> Smart VFR/IFR alternates, airport diagrams/plates, offline brief pack, and one-tap sync to FlightScore iOS.</li>
     </ul>
+  </div>
+
+  <div class="fs-card">
+    <div class="fs-section-head">
+      <span class="fs-label">Summary Header Style</span>
+      <div class="fs-band-pills">
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={summaryStyle === 'compact'}
+          on:click={() => handleSetSummaryStyle('compact')}
+        >
+          Compact
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={summaryStyle === 'scroll'}
+          on:click={() => handleSetSummaryStyle('scroll')}
+        >
+          Scroll
+        </button>
+        <button
+          type="button"
+          class="fs-chip"
+          class:fs-chip--active={summaryStyle === 'pinned'}
+          on:click={() => handleSetSummaryStyle('pinned')}
+        >
+          Pinned
+        </button>
+      </div>
+    </div>
+    <p class="fs-note">
+      Compact pins a single expandable bar; Scroll lets the full summary scroll out of view; Pinned keeps it always expanded.
+    </p>
   </div>
 
   <div class="fs-card">
@@ -6555,5 +6780,21 @@
   }
   .fs-value-list strong {
     color: var(--fs-ink);
+  }
+  .fs-top-summary--compact {
+    padding: 7px 10px;
+    gap: 5px;
+  }
+  .fs-compact-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    cursor: pointer;
+    min-width: 0;
+    text-align: left;
   }
 </style>

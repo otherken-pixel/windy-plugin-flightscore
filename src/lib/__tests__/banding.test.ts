@@ -38,9 +38,21 @@ function station(icao: string, taf: Record<string, unknown> | null): StationWeat
   };
 }
 
-function model(opts: { cbaseM: number; lowCloudPct: number; cape?: number }): StationModelForecastInput {
+function model(opts: { cbaseM?: number; lowCloudPct?: number; cape?: number; windOnly?: boolean }): StationModelForecastInput {
   const ts = Array.from({ length: 24 }, (_, i) => NOW + i * 3_600_000);
   const fill = (v: number) => ts.map(() => v);
+  if (opts.windOnly) {
+    return {
+      product: 'ecmwf',
+      forecastData: {
+        data: {
+          ts,
+          wind: fill(3),
+          windDir: fill(270),
+        },
+      },
+    };
+  }
   return {
     product: 'ecmwf',
     forecastData: {
@@ -48,8 +60,8 @@ function model(opts: { cbaseM: number; lowCloudPct: number; cape?: number }): St
         ts,
         wind: fill(3),
         windDir: fill(270),
-        'cbase-surface': fill(opts.cbaseM),
-        'lclouds-surface': fill(opts.lowCloudPct),
+        'cbase-surface': fill(opts.cbaseM ?? 2500),
+        'lclouds-surface': fill(opts.lowCloudPct ?? 10),
         'cape-surface': fill(opts.cape ?? 0),
         'temp-surface': fill(288),
         'dewpoint-surface': fill(278),
@@ -60,6 +72,7 @@ function model(opts: { cbaseM: number; lowCloudPct: number; cape?: number }): St
 
 const IFR_STORMY_MODEL = model({ cbaseM: 150, lowCloudPct: 95, cape: 1500 });
 const VFR_MODEL = model({ cbaseM: 2500, lowCloudPct: 10 });
+const WIND_ONLY_MODEL = model({ windOnly: true });
 
 describe('route preview banding', () => {
   it('allows Low Risk from official TAF at a future ETD', () => {
@@ -71,34 +84,41 @@ describe('route preview banding', () => {
     expect(a.modelAdvisories).toEqual([]);
   });
 
-  it('caps a model-only route at Moderate Risk, never Low', () => {
+  it('scores a clean VFR Windy model route as Low Risk for non-TAF airports', () => {
     const a = evaluateRoutePreview(
       [station('KOSH', null), station('KMSN', null)],
       60, 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD_ISO, 4500, { KOSH: VFR_MODEL, KMSN: VFR_MODEL }, NOW,
     );
     expect(a.outlookSource).toBe('MODEL');
-    expect(a.band).toBe('Moderate Risk');
+    expect(a.band).toBe('Low Risk');
+    expect(a.coverageIssues.join(' ')).toMatch(/No on-field TAF/);
   });
 
-  it('shows model hazards as advisories without raising the band to High', () => {
+  it('scores a clean mixed official TAF + non-TAF VFR Windy model route as Low Risk', () => {
+    const a = evaluateRoutePreview(
+      [station('KOSH', vfrTaf()), station('KMSN', null)],
+      60, 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD_ISO, 4500, { KMSN: VFR_MODEL }, NOW,
+    );
+    expect(a.outlookSource).toBe('MIXED');
+    expect(a.band).toBe('Low Risk');
+  });
+
+  it('scores IFR/stormy Windy model conditions as High Risk with model findings', () => {
     const a = evaluateRoutePreview(
       [station('KOSH', null), station('KMSN', null)],
       60, 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD_ISO, 4500, { KOSH: IFR_STORMY_MODEL, KMSN: IFR_STORMY_MODEL }, NOW,
     );
-    expect(a.band).toBe('Moderate Risk');
+    expect(a.band).toBe('High Risk');
     expect(a.modelAdvisories.length).toBeGreaterThan(0);
-    expect(a.modelAdvisories.join(' ')).toMatch(/IFR|Convective/);
-    expect(a.allExceedances).toEqual([]);
+    expect(a.allExceedances.length).toBeGreaterThan(0);
   });
 
-  it('keeps a mixed official + model route out of Low Risk', () => {
+  it('keeps wind-only model data (no ceiling evidence) as Unavailable, never Low Risk', () => {
     const a = evaluateRoutePreview(
-      [station('KOSH', vfrTaf()), station('KMSN', null)],
-      60, 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD_ISO, 4500, { KMSN: IFR_STORMY_MODEL }, NOW,
+      [station('KOSH', null), station('KMSN', null)],
+      60, 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD_ISO, 4500, { KOSH: WIND_ONLY_MODEL, KMSN: WIND_ONLY_MODEL }, NOW,
     );
-    expect(a.band).toBe('Moderate Risk');
-    expect(a.headlineLimiter).toMatch(/model estimate only/);
-    expect(a.stations.find((s) => s.icao === 'KMSN')?.modelAdvisories.length).toBeGreaterThan(0);
+    expect(a.band).toBe('Unavailable');
   });
 });
 
@@ -110,18 +130,17 @@ describe('departure window banding', () => {
     expect(slots.map((s) => s.band)).toEqual(['Low Risk', 'Low Risk']);
   });
 
-  it('never shows Low Risk for model-only hours and never raises them to High', () => {
+  it('scores clean non-TAF model hours as Low Risk and stormy IFR model hours as High Risk', () => {
     const vfr = evaluateDepartureWindow(
       [station('KOSH', null)], 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD, 1, 2, { KOSH: VFR_MODEL },
     );
     expect(vfr[0].sourceKind).toBe('MODEL');
-    expect(vfr[0].band).toBe('Moderate Risk');
+    expect(vfr[0].band).toBe('Low Risk');
 
     const stormy = evaluateDepartureWindow(
       [station('KOSH', null)], 'VFR', DEFAULT_LOCAL_MINIMUMS, ETD, 1, 2, { KOSH: IFR_STORMY_MODEL },
     );
-    expect(stormy[0].band).toBe('Moderate Risk');
+    expect(stormy[0].band).toBe('High Risk');
     expect(stormy[0].modelAdvisories.length).toBeGreaterThan(0);
-    expect(stormy[0].limiter).toMatch(/^Model advisory:/);
   });
 });

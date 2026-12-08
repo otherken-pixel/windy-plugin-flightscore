@@ -574,15 +574,15 @@ export function evaluateRoutePreview(
         );
       } else {
         stationCoverageIssues.push(
-          `${st.icao}: ${modelOutlook.modelLabel} model estimate (official visibility not checked)`,
+          `${st.icao}: No on-field TAF · ${modelOutlook.modelLabel} model forecast (official visibility not reported)`,
         );
-      }
-
-      // Model findings are advisories only: they never set or raise the band.
-      modelAdvisories.push(...evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums));
-      const cat = modelOutlook.flightCategory;
-      if ((flightRules === 'VFR' && (cat === 'IFR' || cat === 'LIFR')) || (flightRules === 'IFR' && cat === 'LIFR')) {
-        modelAdvisories.push(`${st.icao}: ${cat} conditions in ${modelOutlook.modelLabel} model`);
+        const modelIssues = evaluateModelMinimums(st.icao, modelOutlook, flightRules, minimums);
+        exceedances.push(...modelIssues);
+        modelAdvisories.push(...modelIssues);
+        const cat = modelOutlook.flightCategory;
+        if ((flightRules === 'VFR' && (cat === 'IFR' || cat === 'LIFR')) || (flightRules === 'IFR' && cat === 'LIFR')) {
+          modelAdvisories.push(`${st.icao}: ${cat} conditions in ${modelOutlook.modelLabel} model`);
+        }
       }
 
     } else {
@@ -672,17 +672,20 @@ export function evaluateRoutePreview(
         scored.limitingFactor ??
         'Conditions within weather preview limits';
 
-      // Model-only stations are display-only: they never raise the band, but a station the
-      // official feeds did not cover keeps the route out of Low Risk (same as missing data).
+      // Allow Low Risk when non-TAF stations are cleanly covered by Windy model ceiling+wind data;
+      // only downgrade for actual exceedances, missing weather, or wind-only (no ceiling) model data.
+      const windOnlyModelCount = evaluations.filter(
+        (e) => e.sourceTier === 'MODEL' && !e.modelOutlook?.hasCeilingEvidence,
+      ).length;
       if (allExceedances.length > 0) {
         if (band === 'low') band = 'moderate';
         headlineLimiter = allExceedances[0];
       } else if (missingWeatherCount > 0 && band === 'low') {
         band = 'moderate';
         headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;
-      } else if (modelCount > 0 && band === 'low') {
+      } else if (windOnlyModelCount > 0 && band === 'low') {
         band = 'moderate';
-        headlineLimiter = `No official weather at ${modelCount} route station${modelCount > 1 ? 's' : ''} (model estimate only)`;
+        headlineLimiter = `Wind-only model data at ${windOnlyModelCount} route station${windOnlyModelCount > 1 ? 's' : ''} (ceiling/visibility unavailable)`;
       }
 
       return {
@@ -701,15 +704,19 @@ export function evaluateRoutePreview(
     }
   }
 
-  // Path B: Future ETD (TAF / Nearby TAF) or AWC METAR fallback evaluation.
-  // The band comes from official feeds only; Windy model stations are display-only advisories.
+  // Path B: Future ETD (TAF / Nearby TAF / Windy Model Outlook) evaluation.
+  // Non-TAF stations with usable Windy model ceiling+wind data are scored directly and may
+  // score Low Risk when conditions match low-risk criteria; wind-only model data stays Unavailable.
   let worstSeverity = -1;
   let worstCat: FlightCategory | 'UNAVAILABLE' = 'UNAVAILABLE';
-  const officialEvaluations = coveredEvaluations.filter((e) => e.sourceTier !== 'MODEL');
-  const modelEvaluations = coveredEvaluations.filter((e) => e.sourceTier === 'MODEL');
-  const modelHasCategory = modelEvaluations.some((e) => e.flightCategory !== 'UNAVAILABLE');
+  const scorableEvaluations = coveredEvaluations.filter(
+    (e) => e.sourceTier !== 'MODEL' || Boolean(e.modelOutlook?.hasCeilingEvidence),
+  );
+  const windOnlyModelEvaluations = coveredEvaluations.filter(
+    (e) => e.sourceTier === 'MODEL' && !e.modelOutlook?.hasCeilingEvidence,
+  );
 
-  for (const ev of officialEvaluations) {
+  for (const ev of scorableEvaluations) {
     if (ev.flightCategory === 'UNAVAILABLE') continue;
     const sev = CAT_SEVERITY[ev.flightCategory] ?? 0;
     if (sev > worstSeverity) {
@@ -720,11 +727,20 @@ export function evaluateRoutePreview(
 
   let band: PreviewBandLabel = 'Low Risk';
   let headlineLimiter =
-    allCoverageIssues.length > 0
-      ? 'No concerns found in checked data (see coverage gaps)'
-      : 'No concerns found in checked official forecast';
+    outlookSource === 'MODEL'
+      ? `VFR conditions forecast in ${modelLabelUsed ?? 'Windy'} model (no on-field TAF)`
+      : outlookSource === 'MIXED'
+        ? `VFR conditions forecast (official + ${modelLabelUsed ?? 'Windy'} model)`
+        : allCoverageIssues.length > 0
+          ? 'No concerns found in checked data (see coverage gaps)'
+          : 'No concerns found in checked official forecast';
 
-  if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
+  if (worstCat === 'UNAVAILABLE') {
+    // Wind-only model or missing ceiling/visibility on every station — NEVER claim VFR / Low Risk / within minimums
+    band = 'Unavailable';
+    headlineLimiter =
+      allCoverageIssues[0] ?? 'Cannot assess ceiling/visibility — required forecast fields unavailable';
+  } else if (!isIfr && (worstCat === 'IFR' || worstCat === 'LIFR')) {
     band = 'High Risk';
     headlineLimiter = allExceedances[0] ?? `${worstCat} conditions forecast for VFR flight`;
   } else if (isIfr && worstCat === 'LIFR') {
@@ -733,25 +749,12 @@ export function evaluateRoutePreview(
   } else if (allExceedances.length > 0) {
     band = allExceedances.length >= 2 ? 'High Risk' : 'Moderate Risk';
     headlineLimiter = allExceedances[0];
-  } else if (worstCat === 'UNAVAILABLE' && modelHasCategory) {
-    // No official forecast at ETD: a model estimate can never verify official visibility or
-    // minimums, so cap at Moderate Risk. Model hazards appear as advisories, not as the band.
-    band = 'Moderate Risk';
-    headlineLimiter =
-      allModelAdvisories.length > 0
-        ? `No official forecast at ETD — see ${modelLabelUsed ?? 'model'} advisories`
-        : `No concerns found in checked ${modelLabelUsed ?? 'model'} fields (official visibility not checked)`;
-  } else if (worstCat === 'UNAVAILABLE') {
-    // Wind-only model or missing ceiling/visibility on every station — NEVER claim VFR / Low Risk / within minimums
-    band = 'Unavailable';
-    headlineLimiter =
-      allCoverageIssues[0] ?? 'Cannot assess ceiling/visibility — required forecast fields unavailable';
   } else if ((!isIfr && worstCat === 'MVFR') || (isIfr && worstCat === 'IFR')) {
     band = 'Moderate Risk';
     headlineLimiter = `${worstCat} conditions forecast at crossing time`;
-  } else if (modelEvaluations.length > 0) {
+  } else if (windOnlyModelEvaluations.length > 0) {
     band = 'Moderate Risk';
-    headlineLimiter = `No official forecast at ${modelEvaluations.length} route station${modelEvaluations.length > 1 ? 's' : ''} (model estimate only)`;
+    headlineLimiter = `Wind-only model data at ${windOnlyModelEvaluations.length} route station${windOnlyModelEvaluations.length > 1 ? 's' : ''} (ceiling unavailable)`;
   } else if (missingWeatherCount > 0) {
     band = 'Moderate Risk';
     headlineLimiter = `Missing weather at ${missingWeatherCount} route station${missingWeatherCount > 1 ? 's' : ''}`;

@@ -32,6 +32,20 @@ describe('fuelStopPlanner', () => {
     const impossible = computeFuelEndurance({ usableFuelGal: 10, gph: 20, flightRules: 'IFR' });
     expect(impossible.feasible).toBe(false);
     expect(impossible.maxLegFuelGal).toBe(0);
+
+    // Regression: 60 gal piston default with 65 GPH turbine burn (only 10m above 45m IFR reserve)
+    // must be flagged infeasible instead of generating 32+ fuel stops!
+    const misconfigured = computeFuelTripTiming({
+      flightEteMin: 455,
+      tripFuelGal: 493,
+      usableFuelGal: 60,
+      gph: 65,
+      flightRules: 'IFR',
+      turnaroundPerStopMin: 35,
+    });
+    expect(misconfigured.feasible).toBe(false);
+    expect(misconfigured.requiredFuelStops).toBe(0);
+    expect(misconfigured.infeasibleReason).toMatch(/Usable fuel \(60 gal\)/);
   });
 
   it('calculates required fuel stops and total door-to-door time including ground turnaround', () => {

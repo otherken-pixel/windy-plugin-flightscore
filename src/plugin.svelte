@@ -143,6 +143,7 @@
   } from './lib/windRouteOptimizer';
   import {
     buildFuelStopPlan,
+    computeFuelEndurance,
     computeRefuelTargetZones,
     DEFAULT_FUEL_TURNAROUND_MIN,
     rankFuelStopCandidates,
@@ -5995,6 +5996,24 @@
           </button>
         {/each}
       </div>
+
+      {#if usableFuelGal > 0 && !computeFuelEndurance({ usableFuelGal, gph, flightRules }).feasible}
+        <div class="fs-row fs-wrap" style="margin-top:6px;gap:6px;">
+          <p class="fs-note fs-warn" style="margin:0;">
+            ⚠ {computeFuelEndurance({ usableFuelGal, gph, flightRules }).infeasibleReason}
+          </p>
+          <button
+            type="button"
+            class="fs-link-btn"
+            on:click={() => {
+              showPerfAssumptions = true;
+              handleSwitchTab('plan');
+            }}
+          >
+            Edit Usable Fuel →
+          </button>
+        </div>
+      {/if}
 
       {#if windOptError}
         <p class="fs-note fs-warn" role="alert">{windOptError}</p>

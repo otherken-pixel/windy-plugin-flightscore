@@ -19,6 +19,8 @@ import type { AirportSearchHit } from './flightScoreApi';
 import { haversineNm } from './routeGeo';
 
 export const DEFAULT_FUEL_TURNAROUND_MIN = 35;
+export const MIN_SAFE_LEG_MIN = 30;
+export const MAX_AUTO_FUEL_STOPS = 6;
 
 export type FuelStopPriority = 'fastest' | 'cheapest';
 
@@ -30,6 +32,7 @@ export interface FuelEnduranceSummary {
   maxLegFuelGal: number;
   maxLegMin: number;
   feasible: boolean;
+  infeasibleReason?: string;
 }
 
 export interface FuelTripTiming {
@@ -40,6 +43,7 @@ export interface FuelTripTiming {
   groundTurnaroundMin: number;
   totalTripMin: number;
   feasible: boolean;
+  infeasibleReason?: string;
 }
 
 export interface RefuelTargetZone {
@@ -114,6 +118,10 @@ export function computeFuelEndurance(opts: {
   const reserveGal = Math.round(((reserveMin / 60) * gph) * 10) / 10;
   const maxLegFuelGal = Math.max(0, Math.round((usable - reserveGal) * 10) / 10);
   const maxLegMin = Math.round((maxLegFuelGal / gph) * 60);
+  const feasible = maxLegFuelGal > 0 && maxLegMin >= MIN_SAFE_LEG_MIN;
+  const infeasibleReason = !feasible
+    ? `Usable fuel (${usable} gal) leaves only ${maxLegMin}m above ${reserveMin}m ${opts.flightRules} reserve at ${gph} GPH — update Usable Fuel in Plan → Performance & fuel assumptions.`
+    : undefined;
   return {
     usableFuelGal: usable,
     gph,
@@ -121,7 +129,8 @@ export function computeFuelEndurance(opts: {
     reserveGal,
     maxLegFuelGal,
     maxLegMin,
-    feasible: maxLegFuelGal > 0,
+    feasible,
+    infeasibleReason,
   };
 }
 
@@ -167,6 +176,7 @@ export function computeFuelTripTiming(opts: {
       groundTurnaroundMin: 0,
       totalTripMin: opts.flightEteMin,
       feasible: false,
+      infeasibleReason: endurance.infeasibleReason,
     };
   }
 
@@ -175,6 +185,18 @@ export function computeFuelTripTiming(opts: {
     opts.tripFuelGal <= endurance.maxLegFuelGal + 0.5
       ? 0
       : Math.max(1, Math.ceil(opts.tripFuelGal / endurance.maxLegFuelGal) - 1);
+  if (requiredFuelStops > MAX_AUTO_FUEL_STOPS) {
+    return {
+      flightEteMin: opts.flightEteMin,
+      tripFuelGal: opts.tripFuelGal,
+      requiredFuelStops: 0,
+      turnaroundPerStopMin,
+      groundTurnaroundMin: 0,
+      totalTripMin: opts.flightEteMin,
+      feasible: false,
+      infeasibleReason: `Trip would require ${requiredFuelStops} fuel stops at ${opts.usableFuelGal} gal usable / ${opts.gph} GPH (max ${MAX_AUTO_FUEL_STOPS} auto stops) — check Usable Fuel & GPH in Plan.`,
+    };
+  }
   const groundTurnaroundMin = requiredFuelStops * turnaroundPerStopMin;
   return {
     flightEteMin: opts.flightEteMin,

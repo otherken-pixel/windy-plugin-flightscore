@@ -171,12 +171,12 @@ describe('fuelStopPlanner', () => {
       KEXP: {
         icao: 'KEXP',
         avgas100ll: null,
-        jetA: { priceDollars: 7.45, fboName: 'Signature', serviceType: 'FS', date: '2026-12-08' },
+        jetA: { priceDollars: 7.45, fboName: 'Signature', serviceType: 'full', date: '2026-12-08' },
       },
       KCHP: {
         icao: 'KCHP',
         avgas100ll: null,
-        jetA: { priceDollars: 5.15, fboName: 'City FBO', serviceType: 'SS', date: '2026-12-08' },
+        jetA: { priceDollars: 5.15, fboName: 'City FBO', serviceType: 'self', date: '2026-12-08' },
       },
     };
 

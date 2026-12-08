@@ -81,7 +81,6 @@
     type SavedUserWaypoint,
   } from './lib/flightscoreLink';
   import {
-    buildFlightScoreDeepLink,
     buildFlightScoreHandoffPreview,
     fetchCorridorAlternates,
     fetchCorridorHazards,
@@ -3880,15 +3879,6 @@
       ].join(' ')
     : '';
 
-  $: deepLinkHref = buildFlightScoreDeepLink({
-    dep: depInput,
-    dest: destInput,
-    stops: parseStopsList(),
-    altFt: cruiseAltFt,
-    etdIso: currentEtdIso(),
-    rules: flightRules,
-  });
-
   $: handoffPreview = buildFlightScoreHandoffPreview({
     dep: depInput,
     dest: destInput,
@@ -3958,7 +3948,6 @@
       tasKt,
       gph,
       usableFuelGal,
-      flightRules,
       turnTimeMin,
       stopEntries,
       cruiseAltFt,

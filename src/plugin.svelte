@@ -13,6 +13,7 @@
     computeTrueCourseDeg,
     extractRouteAveragedWinds,
     extractRouteAveragedWindsWithCoverage,
+    extractWindyPointWinds,
     type AltitudeOptionRow,
   } from './lib/altitudeOptimizer';
   import {
@@ -216,6 +217,7 @@
     WINDY_QUICK_OVERLAYS,
   } from './lib/windyLevels';
   import { resolvePointForecastModel } from './lib/windyPayload';
+  import { formatWindyModelLabel } from './lib/windyModelOutlook';
 
   type PanelTab = 'plan' | 'review' | 'brief';
   let activeTab: PanelTab = 'plan';
@@ -793,20 +795,19 @@
     if (windOptLoading) return;
     const coords = currentRouteCoords();
     if (coords.length < 2) return;
-    const depPt = coords[0];
-    const destPt = coords[coords.length - 1];
-    const etdIso = currentEtdIso();
-    const etdMs = etdIso && Number.isFinite(Date.parse(etdIso)) ? Date.parse(etdIso) : Date.now();
-    const product = resolvePointForecastModel(windyProduct);
-    const modelLabel = formatWindyModelLabel(product);
-    const candidateAlts = buildCandidateWindAlts(cruiseAltFt, flightRules);
-
     windOptLoading = true;
     windOptError = null;
     windOptResult = null;
     clearWindOptOverlay();
 
     try {
+      const depPt = coords[0];
+      const destPt = coords[coords.length - 1];
+      const etdIso = currentEtdIso();
+      const etdMs = etdIso && Number.isFinite(Date.parse(etdIso)) ? Date.parse(etdIso) : Date.now();
+      const product = resolvePointForecastModel(windyProduct);
+      const modelLabel = formatWindyModelLabel(product);
+      const candidateAlts = buildCandidateWindAlts(cruiseAltFt, flightRules);
       const grid = buildCorridorWindGrid({ dep: depPt, dest: destPt, etdEpochMs: etdMs, tasKt });
       if (grid.directDistNm < MIN_WIND_ROUTE_NM) {
         windOptResult = solveWindOptimalRoute({

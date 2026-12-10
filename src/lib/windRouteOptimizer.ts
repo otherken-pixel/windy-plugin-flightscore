@@ -88,6 +88,14 @@ export interface WindRouteCandidate {
   turnPoints: WindOptimalTurnPoint[];
 }
 
+export interface CorridorWindSummary {
+  leftLabel: string;
+  rightLabel: string;
+  leftAvgTwKt: number | null;
+  centerAvgTwKt: number | null;
+  rightAvgTwKt: number | null;
+}
+
 export interface WindRouteOptimizationResult {
   status: 'ok' | 'too-short' | 'incomplete';
   reason?: string;
@@ -107,6 +115,7 @@ export interface WindRouteOptimizationResult {
   bestAtCruiseAlt: WindRouteCandidate | null;
   bestAltitudeDirect: WindRouteCandidate | null;
   bestOverall: WindRouteCandidate | null;
+  corridorWindSummary?: CorridorWindSummary | null;
   candidateAltsFt: number[];
   sampledNodes: number;
   validNodes: number;
@@ -201,6 +210,8 @@ export function buildCorridorWindGrid(opts: {
   for (let s = 0; s < numSlices; s++) {
     const frac = (s + 1) / (numSlices + 1);
     const center = destinationPointNm(dep.lat, dep.lon, bearing, directDistNm * frac);
+    // Use local great-circle bearing at each slice so lateral offsets stay perpendicular on long routes
+    const localBearing = computeTrueCourseDeg(center.lat, center.lon, dest.lat, dest.lon);
     const crossingEpochMs = Math.round(etdEpochMs + directEteMin * frac * 60_000);
     const row: CorridorGridNode[] = [];
     for (let o = 0; o < offsets.length; o++) {
@@ -211,7 +222,7 @@ export function buildCorridorWindGrid(opts: {
           : destinationPointNm(
               center.lat,
               center.lon,
-              (bearing + (offNm > 0 ? 90 : 270)) % 360,
+              (localBearing + (offNm > 0 ? 90 : 270)) % 360,
               Math.abs(offNm),
             );
       const node: CorridorGridNode = {
@@ -298,6 +309,14 @@ export function recalculateWindResultTurnaround(
   };
 }
 
+function cardinalLabelForBearing(bearingDeg: number): string {
+  const norm = ((bearingDeg % 360) + 360) % 360;
+  if (norm >= 315 || norm < 45) return 'North';
+  if (norm >= 45 && norm < 135) return 'East';
+  if (norm >= 135 && norm < 225) return 'South';
+  return 'West';
+}
+
 function edgeMinutesAndTailwind(
   a: { lat: number; lon: number },
   b: { lat: number; lon: number },
@@ -317,7 +336,24 @@ function edgeMinutesAndTailwind(
         : twB != null
           ? twB
           : 0;
-  const gs = Math.max(40, tasKt + tw);
+  const xwFor = (w: { windDirDeg: number; windSpeedKt: number } | null): number | null => {
+    if (!w) return null;
+    const diffRad = ((w.windDirDeg - course) * Math.PI) / 180;
+    return Math.abs(w.windSpeedKt * Math.sin(diffRad));
+  };
+  const xwA = xwFor(windA);
+  const xwB = xwFor(windB);
+  const xw =
+    xwA != null && xwB != null
+      ? (xwA + xwB) / 2
+      : xwA != null
+        ? xwA
+        : xwB != null
+          ? xwB
+          : 0;
+  // Wind-triangle groundspeed including crosswind crab penalty (matches altitudeOptimizer.ts)
+  const effectiveTas = xw < tasKt ? Math.sqrt(tasKt * tasKt - xw * xw) : tasKt * 0.5;
+  const gs = Math.max(40, effectiveTas + tw);
   return { distNm, min: (distNm / gs) * 60, tailwindKt: tw };
 }
 
@@ -694,6 +730,32 @@ export function solveWindOptimalRoute(opts: {
     }
   }
 
+  const cruiseBearing = computeTrueCourseDeg(dep.lat, dep.lon, dest.lat, dest.lon);
+  const leftTws: number[] = [];
+  const centerTws: number[] = [];
+  const rightTws: number[] = [];
+  for (const slice of slices) {
+    for (let o = 0; o < slice.length; o++) {
+      const node = slice[o];
+      const w = samplesByNodeId[node.id]?.windByAltFt[cruiseAltFt];
+      if (!w) continue;
+      const localCrs = computeTrueCourseDeg(node.lat, node.lon, dest.lat, dest.lon);
+      const tw = computeTailwindKt(w.windDirDeg, w.windSpeedKt, localCrs);
+      if (o < centerIdx) leftTws.push(tw);
+      else if (o > centerIdx) rightTws.push(tw);
+      else centerTws.push(tw);
+    }
+  }
+  const avgOrNull = (arr: number[]): number | null =>
+    arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null;
+  const corridorWindSummary: CorridorWindSummary = {
+    leftLabel: cardinalLabelForBearing(cruiseBearing + 270),
+    rightLabel: cardinalLabelForBearing(cruiseBearing + 90),
+    leftAvgTwKt: avgOrNull(leftTws),
+    centerAvgTwKt: avgOrNull(centerTws),
+    rightAvgTwKt: avgOrNull(rightTws),
+  };
+
   return {
     status: 'ok',
     searchWidth,
@@ -703,6 +765,7 @@ export function solveWindOptimalRoute(opts: {
     bestAtCruiseAlt: cruiseSolved.candidate,
     bestAltitudeDirect,
     bestOverall,
+    corridorWindSummary,
     candidateAltsFt,
     sampledNodes: allNodes.length,
     validNodes: validAtCruise,

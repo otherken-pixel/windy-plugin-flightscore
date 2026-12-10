@@ -157,4 +157,104 @@ describe('windRouteOptimizer (lateral + vertical wind-optimal route solver)', ()
     expect(defaultWindSearchWidth(500, 8500)).toBe('wide');
     expect(defaultWindSearchWidth(200, 6500)).toBe('standard');
   });
+
+  it('bends north around a sheared SW jet stream on KCHO -> KELP at FL300 and reports N/Direct/S gradient', () => {
+    const dep = { icao: 'KCHO', lat: 38.1386, lon: -78.4529 };
+    const dest = { icao: 'KELP', lat: 31.8072, lon: -106.3776 };
+    const etd = Date.UTC(2026, 11, 10, 14, 0, 0);
+    const grid = buildCorridorWindGrid({
+      dep,
+      dest,
+      etdEpochMs: etd,
+      tasKt: 300,
+      searchWidth: 'jet-stream',
+    });
+
+    const samplesByNodeId: Record<string, CorridorWindSample> = {};
+    for (const node of grid.allNodes) {
+      // Strong SW jet core along direct & south (offsetNm <= 0); weaker winds north (offsetNm > 0)
+      const speedKt = node.offsetNm > 100 ? 35 : node.offsetNm < 0 ? 115 : 95;
+      samplesByNodeId[node.id] = {
+        windByAltFt: {
+          30000: { windDirDeg: 235, windSpeedKt: speedKt },
+        },
+      };
+    }
+
+    const res = solveWindOptimalRoute({
+      dep,
+      dest,
+      etdEpochMs: etd,
+      cruiseAltFt: 30000,
+      flightRules: 'IFR',
+      tasKt: 300,
+      gph: 65,
+      usableFuelGal: 300,
+      modelLabel: 'ECMWF',
+      searchWidth: 'jet-stream',
+      maxOffsetNm: grid.maxOffsetNm,
+      slices: grid.slices,
+      samplesByNodeId,
+      candidateAltsFt: [30000],
+    });
+
+    expect(res.status).toBe('ok');
+    expect(res.bestAtCruiseAlt?.isDirectOptimal).toBe(false);
+    expect(res.bestAtCruiseAlt!.timeSavedMin).toBeGreaterThanOrEqual(15);
+    expect(res.bestAtCruiseAlt!.turnPoints.every((tp) => tp.offsetNm > 0)).toBe(true);
+    expect(res.corridorWindSummary?.rightLabel).toBe('North');
+    expect(res.corridorWindSummary?.leftLabel).toBe('South');
+    expect(res.corridorWindSummary!.rightAvgTwKt!).toBeGreaterThan(
+      res.corridorWindSummary!.centerAvgTwKt!,
+    );
+  });
+
+  it('keeps KCHO -> KELP direct in a spatially uniform SW wind and accounts for crosswind crab penalty', () => {
+    const dep = { icao: 'KCHO', lat: 38.1386, lon: -78.4529 };
+    const dest = { icao: 'KELP', lat: 31.8072, lon: -106.3776 };
+    const etd = Date.UTC(2026, 11, 10, 14, 0, 0);
+    const grid = buildCorridorWindGrid({
+      dep,
+      dest,
+      etdEpochMs: etd,
+      tasKt: 300,
+      searchWidth: 'jet-stream',
+    });
+
+    const samplesByNodeId: Record<string, CorridorWindSample> = {};
+    for (const node of grid.allNodes) {
+      // Uniform 90 kt pure crosswind/SW wind across entire corridor
+      samplesByNodeId[node.id] = {
+        windByAltFt: {
+          30000: { windDirDeg: 225, windSpeedKt: 90 },
+        },
+      };
+    }
+
+    const res = solveWindOptimalRoute({
+      dep,
+      dest,
+      etdEpochMs: etd,
+      cruiseAltFt: 30000,
+      flightRules: 'IFR',
+      tasKt: 300,
+      gph: 65,
+      usableFuelGal: 300,
+      modelLabel: 'ECMWF',
+      searchWidth: 'jet-stream',
+      maxOffsetNm: grid.maxOffsetNm,
+      slices: grid.slices,
+      samplesByNodeId,
+      candidateAltsFt: [30000],
+    });
+
+    expect(res.status).toBe('ok');
+    expect(res.bestAtCruiseAlt?.isDirectOptimal).toBe(true);
+    // Crosswind crab penalty increases ETE beyond naive `dist / (tas + tw)`
+    const naiveGs = 300 + res.direct.avgTailwindKt;
+    const naiveEteMin = Math.round((res.direct.distNm / naiveGs) * 60);
+    expect(res.direct.eteMin).toBeGreaterThan(naiveEteMin);
+    expect(res.corridorWindSummary?.rightAvgTwKt).not.toBeNull();
+    expect(res.corridorWindSummary?.leftAvgTwKt).not.toBeNull();
+  });
 });

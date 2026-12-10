@@ -1254,7 +1254,18 @@
       const altDirectSaved = solved.bestAltitudeDirect?.totalTimeSavedMin ?? 0;
       const overallSaved = solved.bestOverall?.totalTimeSavedMin ?? 0;
 
-      if (
+      const hasCruiseLateralSavings = Boolean(
+        solved.bestAtCruiseAlt &&
+          !solved.bestAtCruiseAlt.isDirectOptimal &&
+          cruiseSaved >= 2,
+      );
+
+      // Prefer the pilot's planned cruise altitude lateral track whenever it has real savings,
+      // rather than silently dropping a flight-level jet/turboprop down to FL180 Direct under
+      // constant-TAS/GPH assumptions. Altitude alternatives remain one click away in the chips.
+      if (hasCruiseLateralSavings) {
+        windOptSelectedMode = 'cruise';
+      } else if (
         solved.bestOverall &&
         solved.bestAtCruiseAlt &&
         solved.bestOverall.altFt !== solved.bestAtCruiseAlt.altFt &&
@@ -6094,6 +6105,24 @@
                   {#if windOptSnapping} (snapping…){/if}
                 </p>
               {/if}
+            {/if}
+
+            {#if windOptResult.corridorWindSummary}
+              {@const cws = windOptResult.corridorWindSummary}
+              {#if cws.leftAvgTwKt != null && cws.centerAvgTwKt != null && cws.rightAvgTwKt != null}
+                <p class="fs-mono fs-note">
+                  {formatFlightLevelOrFt(windOptResult.direct.altFt)} corridor winds:
+                  {cws.rightLabel} {formatWindComponentLabel(cws.rightAvgTwKt)} ·
+                  Direct {formatWindComponentLabel(cws.centerAvgTwKt)} ·
+                  {cws.leftLabel} {formatWindComponentLabel(cws.leftAvgTwKt)}
+                </p>
+              {/if}
+            {/if}
+
+            {#if activeCand && activeCand.altFt !== windOptResult.direct.altFt && windOptResult.direct.altFt >= 18000}
+              <p class="fs-note">
+                Altitude comparison assumes constant {tasKt} KTAS / {gph} GPH — verify actual TAS &amp; fuel burn at {formatFlightLevelOrFt(activeCand.altFt)}.
+              </p>
             {/if}
 
             {#if activeCand && activeCand.requiredFuelStops > 0}

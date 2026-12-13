@@ -129,6 +129,10 @@
     evaluateRouteProgress,
   } from './lib/routeProgress';
   import {
+    guardPluginInputKeyEvent,
+    sanitizeAirportCodeInput,
+  } from './lib/inputKeyGuard';
+  import {
     buildCandidateWindAlts,
     buildCorridorWindGrid,
     defaultWindSearchWidth,
@@ -4116,7 +4120,13 @@
   });
 </script>
 
-<section class="plugin__content fs-pane">
+<!-- svelte-ignore a11y-no-static-element-interactions -->
+<section
+  class="plugin__content fs-pane"
+  on:keydown={guardPluginInputKeyEvent}
+  on:keypress={guardPluginInputKeyEvent}
+  on:keyup={guardPluginInputKeyEvent}
+>
   <header class="fs-header">
     <div class="fs-brand">
       <FlightScoreLogo size={34} />
@@ -4630,7 +4640,35 @@
     <div class="fs-route-row">
       <div class="fs-grow">
         <label class="fs-label" for="fs-dep">Departure</label>
-        <input id="fs-dep" class="fs-input fs-mono" bind:value={depInput} placeholder="KOSH" maxlength="5" />
+        <input
+          id="fs-dep"
+          class="fs-input fs-mono"
+          type="text"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="characters"
+          spellcheck="false"
+          bind:value={depInput}
+          placeholder="KOSH"
+          on:blur={() => {
+            depInput = sanitizeAirportCodeInput(depInput);
+          }}
+          on:paste={(e) => {
+            const pasted = e.clipboardData?.getData('text');
+            if (pasted) {
+              e.preventDefault();
+              depInput = sanitizeAirportCodeInput(pasted);
+            }
+          }}
+          on:keydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              depInput = sanitizeAirportCodeInput(depInput);
+              destInput = sanitizeAirportCodeInput(destInput);
+              void refreshWeather();
+            }
+          }}
+        />
       </div>
       <button
         type="button"
@@ -4642,7 +4680,35 @@
       </button>
       <div class="fs-grow">
         <label class="fs-label" for="fs-dest">Destination</label>
-        <input id="fs-dest" class="fs-input fs-mono" bind:value={destInput} placeholder="KMSN" maxlength="5" />
+        <input
+          id="fs-dest"
+          class="fs-input fs-mono"
+          type="text"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="characters"
+          spellcheck="false"
+          bind:value={destInput}
+          placeholder="KMSN"
+          on:blur={() => {
+            destInput = sanitizeAirportCodeInput(destInput);
+          }}
+          on:paste={(e) => {
+            const pasted = e.clipboardData?.getData('text');
+            if (pasted) {
+              e.preventDefault();
+              destInput = sanitizeAirportCodeInput(pasted);
+            }
+          }}
+          on:keydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              depInput = sanitizeAirportCodeInput(depInput);
+              destInput = sanitizeAirportCodeInput(destInput);
+              void refreshWeather();
+            }
+          }}
+        />
       </div>
     </div>
 
@@ -4790,6 +4856,10 @@
               id="fs-wp-search"
               class="fs-input fs-mono"
               type="text"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="characters"
+              spellcheck="false"
               placeholder={wpSearchFilter === 'fixes' ? 'Fix / VOR (e.g. JOTBA, CLT)' : 'Airport, fix, or VOR'}
               bind:value={wpSearchQuery}
               on:keydown={(e) => {

@@ -3,7 +3,7 @@
  *
  * Security & Windy TOS:
  * - Stores ONLY an opaque, revocable `fsw_<64-hex>` token in `localStorage['flightscore_windy_token_v1']`.
- * - Never stores Firebase/Supabase JWTs and never transmits Windy forecast data to FlightScore.
+ * - Never stores Firebase JWTs and never transmits Windy forecast data to FlightScore.
  */
 
 import type { LocalPersonalMinimums } from './personalMinimums';

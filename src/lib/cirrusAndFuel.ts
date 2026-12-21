@@ -2,7 +2,7 @@
  * Cirrus Authorized Service Centers (ASCs) & AirNav Fuel Prices client + corridor helpers
  * for `windy-plugin-flightscore`.
  *
- * Zero Supabase dependency — uses the standalone Firebase Gen 2 `windyPluginApi`
+ * Uses the standalone Firebase Gen 2 `windyPluginApi`
  * (and optional `windyAccountApi` user waypoints when linked).
  */
 
